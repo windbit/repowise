@@ -1,9 +1,12 @@
-"""Data matching: a service that models another service's table shares it.
+"""Data matching: which database a table name in two repos belongs to.
 
-The exact pass links a table's readers (SQL, query builders) to the services
-declaring it. A service that only *models* a table (an ORM class, no migration)
-while another service defines its schema reads that service's table all the
-same, and no consumer row says so. The pass here links them.
+A table name says little about the database: two repos that each migrate
+``users`` run two databases, and a repo that reads ``users`` reads the one its
+own service declares. :func:`table_pass` places each reader on the one
+database its evidence names. A service that only *models* a table (an ORM
+class, no migration) while another service defines its schema reads that
+service's table all the same, and no consumer row says so:
+:func:`shared_table_pass` links them.
 """
 
 from __future__ import annotations
@@ -31,6 +34,20 @@ def _rank(c: Contract) -> tuple[int, str, int]:
     return (_SCHEMA_RANK.get(c.meta.get("schema", ""), _MODEL_RANK), c.file_path, c.line or 0)
 
 
+def _defines_schema(provider: Contract) -> bool:
+    return provider.meta.get("schema", "") in _SCHEMA_RANK
+
+
+def is_deferred(consumer: Contract) -> bool:
+    """Every data consumer waits for :func:`table_pass`: the exact pass links by name alone."""
+    return True
+
+
+def reads_own_database(consumer: Contract) -> bool:
+    """A reader whose own service defines the table reads that one and no other repo's."""
+    return True
+
+
 def accepts(provider: Contract, consumer: Contract) -> bool:
     """Whether *consumer* can read *provider*'s table.
 
@@ -41,6 +58,94 @@ def accepts(provider: Contract, consumer: Contract) -> bool:
     """
     embedded = consumer.meta.get("embedded") or provider.meta.get("embedded")
     return not embedded or provider.repo == consumer.repo
+
+
+def _reads_by_file(consumers: list[Contract]) -> dict[tuple[str, str], set[str]]:
+    """The table ids each file reads, by ``(repo, file)``."""
+    reads: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for consumer in consumers:
+        if consumer.contract_type == "data":
+            reads[(consumer.repo, consumer.file_path)].add(
+                normalize_contract_id(consumer.contract_id)
+            )
+    return reads
+
+
+def _repo_by_sibling_tables(
+    repos: set[str],
+    consumer: Contract,
+    siblings: set[str],
+    provider_index: dict[str, list[Contract]],
+) -> str | None:
+    """The one repo of *repos* declaring the most of the other tables *consumer*'s file reads.
+
+    A file queries one database, so the tables it reads together tell which
+    repo's schema it means. Needs a strict lead: a file reading only the
+    ambiguous table, or reading tables every candidate declares, names none.
+    """
+    scores = {
+        repo: sum(
+            any(p.repo == repo and accepts(p, consumer) for p in provider_index.get(table, ()))
+            for table in siblings
+        )
+        for repo in repos
+    }
+    ranked = sorted(scores.values(), reverse=True)
+    if ranked[0] == 0 or ranked[0] == ranked[1]:
+        return None
+    return max(scores, key=lambda repo: scores[repo])
+
+
+def _one_database(
+    servers: list[Contract],
+    consumer: Contract,
+    siblings: set[str],
+    provider_index: dict[str, list[Contract]],
+) -> list[Contract] | None:
+    """The declarations of the one database *consumer* reads, or ``None`` when it names none.
+
+    Repos that define the schema are the databases; a repo that only models the
+    table belongs to the single definer (the shared-table case). Several
+    definers, or several repos with no definer, are several databases.
+    """
+    repos = {p.repo for p in servers}
+    definers = {p.repo for p in servers if _defines_schema(p)}
+    databases = definers or repos
+    if len(databases) < 2 or len(definers) == 1:
+        return servers
+    chosen = _repo_by_sibling_tables(databases, consumer, siblings, provider_index)
+    if chosen is None:
+        return None
+    return [p for p in servers if p.repo == chosen]
+
+
+def table_pass(state: MatchState) -> None:
+    """Link each reader to the declarations of the table it reads, on one database.
+
+    A reader whose own service defines the table reads it and links to no other
+    repo. Otherwise it links to every declaration of one database; when two
+    repos define the table and the reader's file reads no other table that
+    tells them apart, it links to none (:meth:`.common.MatchState.refuse`).
+    """
+    reads = _reads_by_file(state.consumers)
+    for consumer in state.unmatched("data"):
+        key = normalize_contract_id(consumer.contract_id)
+        candidates = state.provider_index.get(key, [])
+        own = [p for p in candidates if internal(p, consumer)]
+        if own:
+            state.mark_served(consumer)
+            if any(_defines_schema(p) for p in own):
+                continue
+        servers = [p for p in candidates if p not in own and accepts(p, consumer)]
+        if not servers:
+            continue
+        siblings = reads[(consumer.repo, consumer.file_path)] - {key}
+        chosen = _one_database(servers, consumer, siblings, state.provider_index)
+        if chosen is None:
+            state.refuse(consumer)
+            continue
+        for provider in chosen:
+            state.add(consumer, provider, LinkStrategy.EXACT_ID)
 
 
 def shared_table_pass(state: MatchState) -> None:

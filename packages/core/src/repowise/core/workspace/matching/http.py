@@ -92,6 +92,39 @@ _GENERIC_SEGMENTS = frozenset(
     }
 )
 
+# Segments of the sign-in endpoints (``/login``, ``/oauth/token``) every service with
+# accounts serves, and the OpenAI-style completion paths any compatible server
+# does (:data:`_PROTOCOL_PATH_RE`). The path alone names no service, so where the
+# call's base is a name nothing in the workspace places, it links to none
+# (:func:`accepts`).
+_AUTH_SEGMENTS = frozenset(
+    {
+        "login",
+        "logout",
+        "signin",
+        "sign-in",
+        "signup",
+        "sign-up",
+        "register",
+        "auth",
+        "oauth",
+        "oauth2",
+        "authorize",
+        "token",
+        "tokens",
+        "refresh",
+        "callback",
+        "userinfo",
+        "whoami",
+        "me",
+    }
+)
+_PROTOCOL_PATH_RE = re.compile(r"^/(?:chat/)?(?:completions|embeddings|responses)$")
+
+# Directories of code that shows how to use a service and is not one, so its routes
+# are no provider.
+_SAMPLE_DIRS = frozenset({"cookbook", "example", "examples", "sample", "samples", "demo", "demos", "playground"})
+
 # Request paths ending in these suffixes are static assets, never API contracts.
 # They are excluded from the candidate pass so a ``fetch('/static/app.js')``
 # can't spuriously link to a provider route that shares a suffix. ``.json`` and
@@ -557,23 +590,68 @@ def aims_elsewhere(consumer: Contract) -> bool:
     return bool(host) and host not in LOCALHOST_HOSTS
 
 
+def _is_shared_path(path: str) -> bool:
+    """True when *path* is a sign-in endpoint or an OpenAI-style completion path.
+
+    A sign-in path is made of :data:`_AUTH_SEGMENTS`, operational words and
+    parameters, with at least one of the first (``/login``, ``/login/{param}``,
+    ``/api/oauth/token``).
+    """
+    core = _candidate_http_path(path)
+    if _PROTOCOL_PATH_RE.match(core):
+        return True
+    segments = [s for s in core.split("/") if s]
+    return any(s in _AUTH_SEGMENTS for s in segments) and all(
+        s in _AUTH_SEGMENTS or s in _GENERIC_SEGMENTS or s == _PARAM for s in segments
+    )
+
+
+# Words of a repo name that name no service.
+_COMMON_REPO_WORDS = frozenset(
+    {"agentek", "windbit", "runtime", "service", "services", "server", "backend", "frontend"}
+)
+_MIN_REPO_WORD = 5
+
+
+def _base_names_repo(consumer: Contract, repo: str) -> bool:
+    """Whether the call's base token carries a distinctive word of *repo*'s name.
+
+    ``${LITELLM_API_BASE}/embeddings`` names ``agentek-litellm`` by what it
+    calls the base, which no config needs to say.
+    """
+    token = re.sub(r"[^a-z0-9]", "", str(consumer.meta.get("base_token", "")).lower())
+    words = {w for w in re.split(r"[-_.]", repo.lower()) if len(w) >= _MIN_REPO_WORD}
+    return any(w in token for w in words - _COMMON_REPO_WORDS)
+
+
+def _is_sample_provider(provider: Contract) -> bool:
+    """Whether *provider* sits in a directory of usage samples (``cookbook/``, ``examples/``)."""
+    return any(part.lower() in _SAMPLE_DIRS for part in provider.file_path.split("/")[:-1])
+
+
 def accepts(provider: Contract, consumer: Contract) -> bool:
     """Whether *provider* may serve *consumer* when the path alone joins them.
 
+    A route in a sample directory (:func:`_is_sample_provider`) serves no one.
     A generic path (:func:`_is_generic_path`) links only to the consumer's
     resolved target repo, or, with no target, to a provider in the consumer's
     own repo (a script probing the server it ships beside) when nothing in the
     call points elsewhere (:func:`aims_elsewhere`): every service answers
-    ``/health``, so an unplaced base says nothing about which one. Any other
-    path is accepted. A path is judged as the code writes it and as a gateway
-    forwards it.
+    ``/health``, so an unplaced base says nothing about which one. A sign-in or
+    completion path (:func:`_is_shared_path`) is refused where the call points
+    elsewhere with no target, for the same reason, and is otherwise open. Any
+    other path is accepted. A path is judged as the code writes it and as a
+    gateway forwards it.
     """
+    if _is_sample_provider(provider):
+        return False
     split = _split_http_id(normalize_contract_id(consumer.contract_id))
     if split is None:
         return True
     paths = (consumer.meta.get("route_path", split[1]), consumer.meta.get(DECLARED_PATH))
     if not any(p and _is_generic_path(p.lower()) for p in paths):
-        return True
+        shared = any(p and _is_shared_path(p.lower()) for p in paths)
+        return not (shared and aims_elsewhere(consumer) and not _base_names_repo(consumer, provider.repo))
     if aims_elsewhere(consumer):
         return False
     return provider.repo == (consumer.meta.get("target_repo") or consumer.repo)
@@ -667,7 +745,13 @@ def base_resolved_pass(state: MatchState) -> None:
     every service that serves it (``ambiguous_path``, a candidate) when they
     share one repo. Services in two or more repos link to none
     (:meth:`.common.MatchState.refuse`).
+
+    A base nothing places is read from its other calls: the path alone settles
+    the target only where the calls a file makes on that base mostly meet
+    routes of the workspace (:func:`_base_is_served`).
     """
+    pending: list[tuple[Contract, list[Contract]]] = []
+    served = _BaseCalls()
     for consumer in state.unmatched("http"):
         if not consumer.meta.get("base_stripped") or "route_path" in consumer.meta:
             continue
@@ -678,8 +762,10 @@ def base_resolved_pass(state: MatchState) -> None:
             for p in state.provider_index[k]
             if not internal(p, consumer) and accepts(p, consumer)
         ]
-        if not providers:
-            continue
+        served.record(consumer, bool(providers))
+        if providers:
+            pending.append((consumer, providers))
+    for consumer, providers in pending:
         # A config target only resolves the link when it actually narrows to a
         # provider; a stale/typo'd target falls back to all providers and must
         # not be treated as resolved (else an ambiguous link emits as exact).
@@ -693,10 +779,53 @@ def base_resolved_pass(state: MatchState) -> None:
             if not consumer.meta.get("target_evidence"):
                 state.refuse(consumer)
             continue
+        elif not served.is_served(consumer) and not any(_base_names_repo(consumer, p.repo) for p in providers):
+            continue
         else:
             strategy = _one_repo_strategy(providers)
         for provider in providers:
             state.add(consumer, provider, strategy)
+
+
+@dataclass(slots=True)
+class _BaseCalls:
+    """The distinct calls each file makes on a base nothing places, and which meet a provider.
+
+    A base placed by config or a host (``target_repo``) needs no such evidence.
+    Unplaced, ``${AGENT_URL}/chat/completions`` meeting one route says no more
+    than that the route exists: when the same file's other calls on that base
+    (``/api/login``, ``/api/room/screen``) meet none, the base is another
+    program that shares the path by chance.
+    """
+
+    calls: defaultdict[tuple[str, str, str], tuple[set[str], set[str]]] = field(
+        default_factory=lambda: defaultdict(lambda: (set(), set()))
+    )
+
+    @staticmethod
+    def _key(consumer: Contract) -> tuple[str, str, str] | None:
+        token = consumer.meta.get("base_token")
+        if not token or consumer.meta.get("target_repo"):
+            return None
+        return consumer.repo, consumer.file_path, str(token)
+
+    def record(self, consumer: Contract, meets_provider: bool) -> None:
+        key = self._key(consumer)
+        if key is None:
+            return
+        every, met = self.calls[key]
+        call = normalize_contract_id(consumer.contract_id)
+        every.add(call)
+        if meets_provider:
+            met.add(call)
+
+    def is_served(self, consumer: Contract) -> bool:
+        """Whether at least half of the calls on *consumer*'s base meet a provider."""
+        key = self._key(consumer)
+        if key is None:
+            return True
+        every, met = self.calls[key]
+        return len(met) * 2 >= len(every)
 
 
 def _one_repo_strategy(providers: list[Contract]) -> LinkStrategy:

@@ -599,6 +599,10 @@ def _url_templates(
     for c in concat.finditer(content, start, end):
         if _requested(content, start, c.start()):
             yield f"`{c.group(2)}${{{name}}}`"
+    named = re.compile(rf"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\+\s*{re.escape(name)}\b")
+    for c in named.finditer(content, start, end):
+        if _requested(content, start, c.start()):
+            yield f"`${{{c.group(1)}}}${{{name}}}`"
 
 
 def _requested(content: str, body: int, at: int) -> bool:
@@ -630,6 +634,8 @@ def _template_prefix(
         return None
     if path.startswith("/") or (not lead and path.startswith(("http://", "https://"))):
         return before.rstrip("/")
+    if lead and not path:
+        return before  # the wrapper only puts an unsettled base in front
     return ""
 
 

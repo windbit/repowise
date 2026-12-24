@@ -106,6 +106,13 @@ _ECOSYSTEM_LANGUAGE = {"nuget": "csharp"}
 _EXPORTABLE_KINDS = frozenset({"function", "method", "class", "interface", "struct", "enum"})
 _JAVA_TYPE_KINDS = frozenset({"class", "interface", "enum"})
 
+#: ECMAScript packages also export type aliases and ``const``/``let`` bindings
+#: (``export type Params = ...``, ``export const PORT = ...``). Other
+#: languages keep their narrower kind set: a Python module-level name is
+#: public by convention only, and its ``constant`` rows would swamp the surface.
+_ES_LANGUAGES = frozenset({"typescript", "javascript"})
+_ES_VALUE_KINDS = frozenset({"type_alias", "constant", "variable"})
+
 
 @dataclass(frozen=True)
 class PublishedPackage:
@@ -560,6 +567,17 @@ def _java_import_names(
     return names
 
 
+def _is_exportable(symbol: IndexedSymbol) -> bool:
+    if symbol.kind in _EXPORTABLE_KINDS:
+        return True
+    # A binding nested in a class or function is not importable by name.
+    return (
+        symbol.language in _ES_LANGUAGES
+        and symbol.kind in _ES_VALUE_KINDS
+        and not outer_scope(local_symbol_id(symbol.symbol_id))
+    )
+
+
 def _surface_symbols(
     package: PublishedPackage, index: RepoIndex, exclude: Callable[[str], bool]
 ) -> list[IndexedSymbol]:
@@ -568,7 +586,7 @@ def _surface_symbols(
     candidates = [
         s
         for s in index.public_symbols()
-        if s.kind in _EXPORTABLE_KINDS
+        if _is_exportable(s)
         and not exclude(s.file_path)
         and s.file_path.startswith(prefix)
     ]

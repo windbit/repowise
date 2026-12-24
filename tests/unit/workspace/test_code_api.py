@@ -507,6 +507,100 @@ class TestSurfaceScope:
             "code::@scope/lib::published",
         ]
 
+    async def test_typescript_types_and_constants_are_published_with_their_barrel(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "lib"
+        (repo / "src" / "node" / "mcp").mkdir(parents=True)
+        (repo / ".repowise").mkdir()
+        (repo / "package.json").write_text(
+            '{"name": "@scope/lib", "exports": {"./*": "./src/*.ts"}}', encoding="utf-8"
+        )
+        (repo / "src" / "node" / "mcp.ts").write_text(
+            "export type { ToolErrorCode } from './mcp/toolErrors.js';\n"
+            "export { toolError } from './mcp/toolErrors.js';\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "node" / "mcp" / "toolErrors.ts").write_text(
+            "export type ToolErrorCode = 'a' | 'b';\n"
+            "export interface ToolOptions { code: ToolErrorCode }\n"
+            "export const MAX_RETRIES = 3;\n"
+            "export const IdParam = String(1);\n"
+            "const hidden = 1;\n"
+            "export function toolError(code: ToolErrorCode) {}\n"
+            "export class Holder {\n  static LIMIT = 5;\n}\n",
+            encoding="utf-8",
+        )
+        index = await make_repo_index(repo, _parse(repo), alias="lib")
+        try:
+            surface = build_code_surface(
+                {"lib": repo}, WorkspaceIndex({"lib": index}), make_exclude_predicate()
+            )
+        finally:
+            await index.close()
+        published = {c.contract_id for c in surface.for_repo("lib")}
+        assert {
+            "code::@scope/lib::ToolErrorCode",
+            "code::@scope/lib::ToolOptions",
+            "code::@scope/lib::MAX_RETRIES",
+            "code::@scope/lib::IdParam",
+            "code::@scope/lib::toolError",
+            "code::@scope/lib::Holder",
+        } <= published
+        assert "code::@scope/lib::hidden" not in published
+        assert "code::@scope/lib::LIMIT" not in published
+        files = {c.contract_id: c.file_path for c in surface.for_repo("lib")}
+        assert files["code::@scope/lib::ToolErrorCode"] == "src/node/mcp/toolErrors.ts"
+
+    async def test_an_import_type_of_a_type_alias_consumes_it(self, tmp_path: Path):
+        lib = tmp_path / "lib"
+        (lib / "src").mkdir(parents=True)
+        (lib / ".repowise").mkdir()
+        (lib / "package.json").write_text(
+            '{"name": "@scope/lib", "exports": {"./*": "./src/*.ts"}}', encoding="utf-8"
+        )
+        (lib / "src" / "api.ts").write_text(
+            "export type QueryParams = Record<string, string>;\n", encoding="utf-8"
+        )
+        app = tmp_path / "app"
+        (app / ".repowise").mkdir(parents=True)
+        lib_index = await make_repo_index(lib, _parse(lib), alias="lib")
+        app_index = await make_repo_index(
+            app,
+            {},
+            alias="app",
+            external_edges=[("client.ts", "external:@scope/lib/api", ["QueryParams"])],
+        )
+        try:
+            surface = build_code_surface(
+                {"lib": lib, "app": app},
+                WorkspaceIndex({"lib": lib_index, "app": app_index}),
+                make_exclude_predicate(),
+            )
+        finally:
+            await lib_index.close()
+            await app_index.close()
+        assert [(c.contract_id, c.file_path) for c in surface.for_repo("app")] == [
+            ("code::@scope/lib::QueryParams", "client.ts")
+        ]
+
+    async def test_a_python_module_constant_is_not_published(self, tmp_path: Path):
+        repo = tmp_path / "lib"
+        (repo / "pkg").mkdir(parents=True)
+        (repo / ".repowise").mkdir()
+        (repo / "pyproject.toml").write_text('[project]\nname = "pkg"\n', encoding="utf-8")
+        (repo / "pkg" / "__init__.py").write_text(
+            "LIMIT = 5\n\n\ndef run(a):\n    pass\n", encoding="utf-8"
+        )
+        index = await make_repo_index(repo, _parse(repo), alias="lib")
+        try:
+            surface = build_code_surface(
+                {"lib": repo}, WorkspaceIndex({"lib": index}), make_exclude_predicate()
+            )
+        finally:
+            await index.close()
+        assert [c.contract_id for c in surface.for_repo("lib")] == ["code::pkg::run"]
+
     async def test_an_ambiguous_dunder_all_name_is_refused_not_guessed(
         self, tmp_path: Path
     ):

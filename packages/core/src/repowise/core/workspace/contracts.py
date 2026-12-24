@@ -130,7 +130,7 @@ CONTRACTS_FILENAME = "contracts.json"
 # the workspace repo whose routes its calls hit (#7549); ignores Python client
 # names inside other receivers (#7363) and reads explicit methods on aiohttp
 # route decorators (#7366).
-CONTRACTS_VERSION = 20
+CONTRACTS_VERSION = 21
 
 #: ``meta["kind"]`` of a topic contract: the destination a broker call names.
 #: A queue is read by one consumer group; a topic, subject or channel fans
@@ -1011,7 +1011,7 @@ async def stored_origins(paths: Collection[str], repo_index: RepoIndex | None) -
 
 
 async def _production_ends(
-    contracts: list[Contract], repo_index: RepoIndex | None
+    contracts: list[Contract], repo_index: RepoIndex | None, *, data_tooling_repos: Collection[str] = ()
 ) -> tuple[list[Contract], int]:
     """*contracts* without the ends in non-production code, and how many were left out.
 
@@ -1034,7 +1034,15 @@ async def _production_ends(
         return contracts, 0
     origins = await stored_origins(judged, repo_index)
     left_out = {p for p in judged if origins.get(p) in _NOT_CONTRACT_ORIGINS}
-    kept = [c for c in contracts if c.file_path not in left_out]
+    kept = [
+        c for c in contracts
+        if c.file_path not in left_out or (
+            c.repo in data_tooling_repos
+            and origins.get(c.file_path) == "tooling"
+            and c.contract_type == "data"
+            and c.role == "consumer"
+        )
+    ]
     return kept, len(contracts) - len(kept)
 
 
@@ -1104,7 +1112,9 @@ async def _extract_one_repo(
     # The probe still sees every end a dialect read: a call left out for its
     # origin was recognised, not missed.
     read = contracts
-    contracts, dropped = await _production_ends(contracts, repo_index)
+    contracts, dropped = await _production_ends(
+        contracts, repo_index, data_tooling_repos=extraction.contract_config.data_tooling_repos
+    )
     if dropped:
         stats[NON_PRODUCTION_ENDS_STAT] = dropped
     # A route only a never-mounted copy of a register function declares is not served.

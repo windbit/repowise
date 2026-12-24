@@ -144,3 +144,11 @@ def test_a_mock_index_still_reads_its_session(monkeypatch) -> None:
     kept, dropped = asyncio.run(_production_ends(contracts, MagicMock(repo_id="r")))
     assert [c.file_path for c in kept] == ["frontend/lib/api/client.ts"]
     assert dropped == 1
+
+
+def test_data_tooling_requires_opt_in_and_only_includes_readers() -> None:
+    reader = _end('scripts/report.py', 'consumer', 'data')
+    ends = [reader, _end('scripts/report.py'), _end('scripts/report.py', 'provider', 'data'),
+            _end('tests/test_report.py', 'consumer', 'data')]
+    assert asyncio.run(_production_ends(ends, None)) == ([], 4)
+    assert asyncio.run(_production_ends(ends, None, data_tooling_repos=['app'])) == ([reader], 3)
