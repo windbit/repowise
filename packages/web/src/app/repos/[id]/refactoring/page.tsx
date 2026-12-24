@@ -251,7 +251,9 @@ export default function RefactoringPage({ params }: { params: Promise<{ id: stri
     // Summed from the facets, not from the rollup: the facets follow the status
     // filter and the rollup does not, so under "Resolved" the rollup would put
     // the open total on a tab that lists resolved rows.
-    { id: "all" as const, label: t("tabAll"), badge: facetTotal },
+    // No "0" on All: the list then says how many sit in the full inventory,
+    // and a bare 0 beside the lede's count reads as a contradiction.
+    { id: "all" as const, label: t("tabAll"), ...(facetTotal > 0 ? { badge: facetTotal } : {}) },
     { id: "structural" as const, label: t("tabStructural"), badge: structuralCount },
     ...TYPE_ORDER.filter((t) => t !== "performance_fix").map((t) => ({
       id: t,
@@ -402,7 +404,7 @@ export default function RefactoringPage({ params }: { params: Promise<{ id: stri
         }}
         onAiPrompt={(plan) => setPromptFor({ kind: "plan", id: plan.id, filePath: plan.file_path })}
         onGenerateCode={onGenerateCode}
-        settingsHref={`${prefix}/settings`}
+        settingsHref={providerSetupHref(repoId)}
         modelSetting={modelSetting}
         fileHref={fileHref}
       />

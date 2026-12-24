@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from repowise.core.workspace.contracts import Contract, ContractLink
+from repowise.core.workspace.config import ConformanceRule, ContractConfig, WorkspaceConfig
+from repowise.core.workspace.conformance import check_conformance
+from repowise.core.workspace.contracts import Contract, ContractLink, _build_manual_links
 from repowise.core.workspace.cross_repo import (
     CrossRepoCoChange,
     CrossRepoOverlay,
@@ -46,7 +48,7 @@ def _consumer(repo, cid, ctype="http", file="src/client.py") -> Contract:
 
 
 def _link(
-    cid, p_repo, p_file, c_repo, c_file, ctype="http", match="exact", conf=0.72
+    cid, p_repo, p_file, c_repo, c_file, ctype="http", match="exact", conf=0.72, strategy=None
 ) -> ContractLink:
     return ContractLink(
         contract_id=cid,
@@ -61,6 +63,7 @@ def _link(
         consumer_file=c_file,
         consumer_symbol="call",
         consumer_service=None,
+        strategy=strategy,
     )
 
 
@@ -173,8 +176,10 @@ def test_parallel_links_aggregate_into_one_weighted_edge():
         _consumer("web", "http::GET::/b", file="web/c.py"),
     ]
     links = [
-        _link("http::GET::/a", "api", "api/h.py", "web", "web/c.py", match="exact", conf=0.9),
-        _link("http::GET::/b", "api", "api/h.py", "web", "web/c.py", match="candidate", conf=0.5),
+        _link("http::GET::/b", "api", "api/h.py", "web", "web/c.py", match="candidate", conf=0.5,
+              strategy="prefix_stripped"),
+        _link("http::GET::/a", "api", "api/h.py", "web", "web/c.py", match="exact", conf=0.9,
+              strategy="exact_id"),
     ]
     graph = build_system_graph(contracts, links, CrossRepoOverlay(), {})
     edges = _edges_by_key(graph)
@@ -182,12 +187,90 @@ def test_parallel_links_aggregate_into_one_weighted_edge():
     assert edge.weight == 2
     assert edge.confidence == 0.9  # max of contributors
     assert edge.match_type == "exact"  # most authoritative wins
+    assert edge.strategy == "exact_id"  # the strategy behind the edge's confidence
     assert set(edge.contract_refs) == {"http::GET::/a", "http::GET::/b"}
 
 
 # ---------------------------------------------------------------------------
 # Package + co-change edges
 # ---------------------------------------------------------------------------
+
+
+def test_manual_package_link_is_a_conformance_dependency():
+    config = WorkspaceConfig.from_dict({"contracts": {"manual_links": [{
+        "from_repo": "server",
+        "to_repo": "shared",
+        "contract_type": "package",
+        "contract_id": "package::shared",
+    }]}})
+    graph = build_system_graph(
+        [], _build_manual_links(config.contracts.manual_links), CrossRepoOverlay(), {}
+    )
+    [edge] = graph.edges
+    assert (edge.source, edge.target, edge.kind) == ("server", "shared", "package")
+    assert (edge.structural, edge.match_type, edge.family, edge.strategy) == (
+        True, "manual", "build", "manual"
+    )
+    [violation] = check_conformance(graph, [ConformanceRule(source="server", target="shared")])
+    assert (violation.source, violation.target, violation.edge_kind) == (
+        "server", "shared", "package"
+    )
+
+
+def test_manual_socket_link_keeps_its_edge_kind():
+    config = ContractConfig.from_dict({"manual_links": [{
+        "from_repo": "client",
+        "to_repo": "server",
+        "contract_type": "socket",
+        "contract_id": "socket::/game",
+    }]})
+    graph = build_system_graph([], _build_manual_links(config.manual_links), CrossRepoOverlay(), {})
+    [edge] = graph.edges
+    assert (edge.source, edge.target, edge.kind, edge.match_type) == (
+        "client", "server", "socket", "manual"
+    )
+
+
+def test_manual_provider_link_reverses_direction():
+    config = ContractConfig.from_dict({"manual_links": [{
+        "from_repo": "shared",
+        "to_repo": "server",
+        "contract_type": "package",
+        "contract_id": "package::shared",
+        "from_role": "provider",
+    }]})
+    graph = build_system_graph([], _build_manual_links(config.manual_links), CrossRepoOverlay(), {})
+    [edge] = graph.edges
+    assert (edge.source, edge.target, edge.kind) == ("server", "shared", "package")
+
+
+def test_manual_code_link_maps_to_package():
+    config = ContractConfig.from_dict({"manual_links": [{
+        "from_repo": "server",
+        "to_repo": "shared",
+        "contract_type": "code",
+        "contract_id": "code::shared::Thing",
+    }]})
+    graph = build_system_graph([], _build_manual_links(config.manual_links), CrossRepoOverlay(), {})
+    [edge] = graph.edges
+    assert (edge.source, edge.target, edge.kind) == ("server", "shared", "package")
+
+
+def test_manual_and_manifest_package_evidence_aggregate():
+    config = ContractConfig.from_dict({"manual_links": [{
+        "from_repo": "server",
+        "to_repo": "shared",
+        "contract_type": "package",
+        "contract_id": "package::shared",
+    }]})
+    overlay = CrossRepoOverlay(package_deps=[CrossRepoPackageDep(
+        source_repo="server", target_repo="shared", source_manifest="package.json",
+        kind="npm_local_path",
+    )])
+    graph = build_system_graph([], _build_manual_links(config.manual_links), overlay, {})
+    [edge] = graph.edges
+    assert (edge.weight, edge.match_type, edge.strategy) == (2, "exact", "manual")
+    assert set(edge.contract_refs) == {"package::shared", "npm_local_path:package.json"}
 
 
 def test_package_dep_edge_points_dependent_to_dependency():
@@ -329,6 +412,8 @@ def test_system_graph_json_shape_is_locked():
         "weight",
         "structural",
         "contract_refs",
+        "strategy",
+        "family",
     }
     assert set(data["diagnostics"]) == {
         "total_providers",
@@ -339,15 +424,53 @@ def test_system_graph_json_shape_is_locked():
         "unmatched_consumers",
         "unmatched_by_reason",
         "orphan_providers",
+        "in_service_consumers",
         "providers_by_layer",
         "consumers_by_layer",
         "http_consumers_unresolved",
         "http_consumer_coverage",
+        "http_consumers_linked",
+        "http_link_coverage",
         "symbol_identity",
         "schema_coverage",
         "openapi",
         "code_api",
+        "unrecognised_call_files",
+        "unrecognised_call_file_count",
+        "topic_names_unresolved",
+        "unrecognised_message_files",
+        "unrecognised_message_file_count",
     }
+
+
+def test_every_edge_kind_has_one_family():
+    from repowise.core.workspace.system_graph import (
+        EDGE_FAMILIES,
+        EDGE_KIND_FAMILY,
+        EDGE_KINDS,
+        edge_family,
+    )
+
+    assert set(EDGE_KIND_FAMILY) == set(EDGE_KINDS)
+    assert set(EDGE_KIND_FAMILY.values()) == set(EDGE_FAMILIES)
+    assert [edge_family(k) for k in ("http", "db", "package", "co_change")] == [
+        "runtime",
+        "data",
+        "build",
+        "history",
+    ]
+    # An unmapped kind is non-structural in the builder, so it is history here.
+    assert edge_family("carrier_pigeon") == "history"
+
+
+def test_edges_serialize_their_family():
+    contracts = [
+        _provider("api", "http::GET::/users", file="api/h.py"),
+        _consumer("web", "http::GET::/users", file="web/c.py"),
+    ]
+    links = [_link("http::GET::/users", "api", "api/h.py", "web", "web/c.py")]
+    graph = build_system_graph(contracts, links, CrossRepoOverlay(), {})
+    assert [e.to_dict()["family"] for e in graph.edges] == ["runtime"]
 
 
 def test_round_trip_serialization():
@@ -370,3 +493,22 @@ def test_save_and_load(tmp_path: Path):
 
 def test_load_missing_returns_none(tmp_path: Path):
     assert load_system_graph(tmp_path) is None
+
+
+def test_adjacency_is_the_one_view_every_walk_reads():
+    from repowise.core.workspace.system_graph import SystemEdge
+
+    def edge(src, tgt, kind, structural=True):
+        return SystemEdge(
+            id=f"{src}->{tgt}:{kind}", source=src, target=tgt, kind=kind,
+            match_type="exact", confidence=1.0, weight=1, structural=structural,
+        )
+
+    http, event, co = edge("a", "b", "http"), edge("a", "b", "event"), edge("b", "c", "co_change", False)
+    graph = SystemGraph(edges=[http, event, co])
+    assert graph.adjacency() == {"a": {"b": [http, event]}}
+    assert graph.adjacency(impact=True) == {"b": {"a": [http, event]}}
+    assert graph.adjacency(behavioral=True, impact=True) == {
+        "b": {"a": [http, event], "c": [co]},
+        "c": {"b": [co]},
+    }

@@ -25,6 +25,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from ...models import FileInfo, Symbol
+from .aura_bundle_js import aura_bundle_js_symbols
 from .cpp_macros import cpp_macro_synthetic_symbols
 from .csharp_extension_blocks import csharp_extension_block_symbols
 from .csharp_mvvm import csharp_synthetic_symbols
@@ -59,7 +60,24 @@ _SYNTHETIC_PROVIDERS: dict[str, list[_Provider]] = {
     # A .razor/.cshtml file *is* the component: the name comes from the
     # filename (PascalCase by convention), same as Svelte/Vue.
     "razor": [sfc_component_symbols],
+    # Aura bundle JS is an object literal of handlers; path-gated to
+    # aura/<b>/<b>{Controller,Helper,Renderer}.js inside the provider.
+    "javascript": [aura_bundle_js_symbols],
 }
+
+# Providers whose symbols the source does declare, in a shape the grammar
+# misreads: the file that is a component, an Aura handler key, a registration
+# macro's argument, a C# 14 extension block member. Every other provider's
+# symbols come from an annotation processor, the compiler or a source
+# generator, and are marked ``is_synthesized``.
+_SOURCE_DECLARED: frozenset[_Provider] = frozenset(
+    {
+        sfc_component_symbols,
+        aura_bundle_js_symbols,
+        cpp_macro_synthetic_symbols,
+        csharp_extension_block_symbols,
+    }
+)
 
 
 def extract_synthetic_symbols(root: Node, src: str, file_info: FileInfo) -> list[Symbol]:
@@ -72,5 +90,9 @@ def extract_synthetic_symbols(root: Node, src: str, file_info: FileInfo) -> list
         return []
     out: list[Symbol] = []
     for provider in providers:
-        out.extend(provider(root, src, file_info))
+        symbols = provider(root, src, file_info)
+        if provider not in _SOURCE_DECLARED:
+            for symbol in symbols:
+                symbol.is_synthesized = True
+        out.extend(symbols)
     return out

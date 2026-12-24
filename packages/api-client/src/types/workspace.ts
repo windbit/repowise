@@ -1,3 +1,5 @@
+import type { ContractOriginWire, LinkStrategyWire } from "@repowise-dev/types/workspace";
+
 // ---------------------------------------------------------------------------
 // Workspace
 // ---------------------------------------------------------------------------
@@ -13,6 +15,9 @@ export interface WorkspaceRepoEntry {
   file_count: number;
   symbol_count: number;
   page_count: number;
+  // Pages whose freshness status is fresh, out of `page_count`.
+  fresh_page_count: number;
+  // Mean wiki page confidence, 0-100. Not a share of files documented.
   doc_coverage_pct: number;
   hotspot_count: number;
   // Canonical 0-100 health score. Optional so a frontend ahead of its server
@@ -23,6 +28,12 @@ export interface WorkspaceRepoEntry {
   status?: "indexed" | "needs_index" | "missing_dir" | null;
   docs_enabled?: boolean | null;
   docs_skip_reason?: string | null;
+  // Index-vs-checkout freshness, as the repo summary reports it. Optional for
+  // a server that predates it; `index_behind` null means the comparison could
+  // not run, which is not the same as current.
+  indexed_commit?: string | null;
+  live_head?: string | null;
+  index_behind?: boolean | null;
 }
 
 export interface WorkspaceSyncResult {
@@ -85,6 +96,8 @@ export interface WorkspaceContractEntry {
    * just cannot be traversed into the call graph.
    */
   symbol_id: string | null;
+  /** What established the contract (`route_registration`, `client_call`, ...). */
+  origin?: ContractOriginWire | null;
   /**
    * Extractor-supplied detail (`extraction_layer`, `framework`, `method`,
    * `path`, `table`, `package`...). Keys vary by contract type.
@@ -96,6 +109,8 @@ export interface WorkspaceContractLinkEntry {
   contract_id: string;
   contract_type: string;
   match_type: string;
+  /** The matching rule that made the link (`exact_id`, `binding_routed`, ...); `match_type` derives from it. */
+  strategy?: LinkStrategyWire | null;
   confidence: number;
   provider_repo: string;
   provider_file: string;
@@ -158,6 +173,20 @@ export interface WorkspaceContractDetail {
   unmatched_reason: string | null;
 }
 
+export interface WorkspaceCoChangeEvidence {
+  /** Distinct author emails behind the pair (bounded sample). */
+  authors: string[];
+  /** Example matched commit pairs: short SHAs, date, time gap in hours. */
+  commit_pairs: {
+    source_sha: string;
+    target_sha: string;
+    date: string;
+    gap_hours: number;
+  }[];
+  /** Largest time gap between the sampled paired commits, hours. */
+  max_gap_hours: number;
+}
+
 export interface WorkspaceCoChangeEntry {
   source_repo: string;
   source_file: string;
@@ -166,6 +195,8 @@ export interface WorkspaceCoChangeEntry {
   strength: number;
   frequency: number;
   last_date: string;
+  /** Bounded supporting evidence (#483); null for pre-evidence overlays. */
+  evidence: WorkspaceCoChangeEvidence | null;
 }
 
 export interface WorkspaceCoChangesResponse {
@@ -202,9 +233,10 @@ export interface WorkspaceGraphNode {
   repo_id: string;
   name: string;
   file_count: number;
+  /** Mean wiki page confidence, 0-100. */
   coverage_pct: number;
-  health_score: number;
-  health_score_source: "canonical" | "derived";
+  /** Code health, 0-100; null when health has not scored the repo. */
+  health_score: number | null;
   top_language: string;
 }
 
@@ -233,6 +265,11 @@ export type {
   SystemGraph,
   SystemEdgeKind,
   SystemEdgeMatchType,
+  ServiceLinkDirection,
+  ServiceLinkEntry,
+  ServiceLinkEvidence,
+  ServiceLinksTotal,
+  ServiceLinksBetween,
   ExtractionDiagnostics,
   RepoDiagnostics,
   UnmatchedConsumer,
@@ -267,14 +304,18 @@ export type {
 
 import type {
   SystemGraph,
+  ServiceLinksBetween,
   CrossRepoBlastRadius,
   BreakingChangeReport,
   ConformanceReport,
   ArchitectureMetrics,
 } from "@repowise-dev/types";
 
-/** `GET /api/workspace/system-graph` — the full service-granular system graph. */
+/** `GET /api/workspace/system-graph` — the service-granular system graph (`?view=map`: its lean view). */
 export type WorkspaceSystemGraphResponse = SystemGraph;
+
+/** `GET /api/workspace/system-graph/links` — one page of links between two services. */
+export type WorkspaceLinksBetweenResponse = ServiceLinksBetween;
 
 /** `GET /api/workspace/blast-radius` — cross-repo downstream impact set. */
 export type WorkspaceBlastRadiusResponse = CrossRepoBlastRadius;
@@ -287,3 +328,6 @@ export type WorkspaceConformanceResponse = ConformanceReport;
 
 /** `GET /api/workspace/architecture` — architecture-complexity metrics + roles. */
 export type WorkspaceArchitectureResponse = ArchitectureMetrics;
+
+/** `GET /api/workspace/estate` — the estate report `repowise report estate` prints. */
+export type { EstateReport as WorkspaceEstateResponse } from "@repowise-dev/types";

@@ -20,6 +20,7 @@ from repowise.core.analysis.decisions.discovery import (
     DiscoveryReport,
     run_update_discovery,
 )
+from repowise.core.analysis.held_origins import shown_hotspot_count
 from repowise.core.index_scope import FAST_TO_FULL_COMMAND, MODEL_COMMAND
 from repowise.core.pipeline.progress import ProgressCallback
 
@@ -84,6 +85,7 @@ async def _run_dead_code_analysis(
             repo_root=repo_path,
             unindexed_source_files=unindexed_source_files,
             dotnet_index=getattr(graph_builder, "dotnet_index", None),
+            build_units=getattr(graph_builder, "build_units", None),
         )
 
         def _step(_stage: str) -> None:
@@ -148,6 +150,7 @@ async def _run_doc_drift_analysis(
             symbols=(
                 SymbolOptions(graph_symbol_names(graph_builder.graph())) if graph_builder else None
             ),
+            cache_dir=Path(repo_path) / ".repowise" if repo_path else None,
         )
 
         def _step(_stage: str) -> None:
@@ -192,6 +195,7 @@ def _build_pipeline_coverage(
         from repowise.core.analysis.health.coverage import (
             CoverageConfig,
             build_coverage_map,
+            prefix_hint,
         )
         from repowise.core.repo_config import load_repo_config
 
@@ -219,25 +223,29 @@ def _build_pipeline_coverage(
             more = f" (+{len(report_paths) - 3} more)" if len(report_paths) > 3 else ""
             progress.on_message(
                 "info",
-                f"→ coverage: {resolved.matched} files matched from {names}{more}",
+                f"→ coverage: {0 if resolved.withheld else resolved.matched} files "
+                f"matched from {names}{more}",
             )
             skipped = len(resolved.unmatched) + len(resolved.ambiguous)
-            if skipped:
-                sample = ", ".join((resolved.unmatched + resolved.ambiguous)[:3])
+            sample = ", ".join((resolved.unmatched + resolved.ambiguous)[:3])
+            if resolved.withheld:
+                progress.on_message(
+                    "warning",
+                    f"  ↳ {skipped} report file(s) did not map (e.g. {sample}), more "
+                    "than half the report, so no coverage was kept; "
+                    f"{prefix_hint(resolved.suggested_prefixes)}.",
+                )
+            elif skipped:
                 progress.on_message(
                     "warning",
                     f"  ↳ {skipped} report file(s) did not map to the repo tree "
                     f"(e.g. {sample}). Set coverage.strip_prefix in "
                     f".repowise/config.yaml if paths are off.",
                 )
-            if resolved.mapping_partial:
-                progress.on_message(
-                    "warning",
-                    "  ↳ more than half the report did not map: the stored "
-                    "coverage is a fragment, not the whole repository.",
-                )
             for path, err in errors:
                 progress.on_message("warning", f"  ↳ coverage {path.name}: {err}")
+            if stale := resolved.alignment.warning():
+                progress.on_message("warning", f"  ↳ coverage: {stale}")
 
         return (
             resolved.coverage_map,
@@ -273,7 +281,6 @@ async def _run_health_analysis(
             # walk tick the bar sits at 0 through the duplication scan and
             # the entire pre-walk — most of the phase's wall-clock.
             progress.on_phase_start("health", 2 * len(parsed_files))
-
 
         # Ingest coverage (auto-discovered or explicitly passed) so biomarkers
         # see real line/branch coverage instead of the has_test_file fallback.
@@ -331,13 +338,7 @@ async def _run_health_analysis(
             report.coverage_provenance = coverage_provenance
 
         if progress:
-            findings_count = len(report.findings)
-            avg = report.kpis.get("average_health", 10.0)
-            worst = report.kpis.get("worst_performer_score", 10.0)
-            progress.on_message(
-                "info",
-                f"→ {findings_count} health findings · avg {avg}/10 · worst {worst}/10",
-            )
+            progress.on_message("info", _health_summary(report, git_meta_map))
 
         _phase_done(progress, "health")
         return report
@@ -346,6 +347,35 @@ async def _run_health_analysis(
             progress.on_message("warning", f"Health analysis skipped: {exc}")
         _phase_done(progress, "health")
         return None
+
+
+def _health_summary(report: Any, git_meta_map: dict[str, dict]) -> str:
+    """The health phase's closing line. Its hotspot count is the one every
+    surface quotes: the scored files' origins are known only from here.
+
+    The worst file is picked from production code, and the average counts
+    every scored file, so vendored, generated or test code can pull the average
+    below the worst. Production's own average sits beside the worst whenever
+    the two populations differ, labelled as ``repowise health`` labels it.
+    """
+    kpis = report.kpis
+    avg = kpis.get("average_health")
+    worst = kpis.get("worst_performer_score")
+    production = kpis.get("production_average")
+    hotspots = shown_hotspot_count(
+        git_meta_map, {m.file_path: m.code_origin for m in report.metrics}
+    )
+    parts = [f"→ {len(report.findings)} health findings"]
+    # ``None`` when no file was scored (only data, markup or config files).
+    if avg is not None:
+        parts.append(f"code health {avg}/10")
+    if production is not None and kpis.get("production_file_count") != kpis.get("file_count"):
+        parts.append(f"production code {production}/10")
+    if worst is not None:
+        parts.append(f"worst {worst}/10")
+    if hotspots:
+        parts.append(f"{hotspots:,} hotspots")
+    return " · ".join(parts)
 
 
 async def _run_session_discovery(
@@ -541,6 +571,12 @@ async def _add_session_decisions(
             progress.on_message("warning", f"Session decision mining skipped: {exc}")
 
 
+def _aside(reason: str) -> str:
+    """A source's reason as the aside in a list: "switched off", not "(This source is switched off)"."""
+    text = reason.rstrip(".").removeprefix("This source is ")
+    return text[:1].lower() + text[1:] if text[1:2].islower() else text
+
+
 def _report_decision_sources(
     progress: ProgressCallback,
     report: Any,
@@ -575,9 +611,7 @@ def _report_decision_sources(
         and _found_nothing(source, bs, not_run=not_run, failures=failures, staged=staged)
     ]
     if staged:
-        progress.on_message(
-            "info", f"→ {staged} session-discovery candidate(s) staged for review"
-        )
+        progress.on_message("info", f"→ {staged} session-discovery candidate(s) staged for review")
     if empty:
         progress.on_message("info", f"→ Nothing found in: {', '.join(empty)}")
     for source, label in _DECISION_SOURCE_LABELS:
@@ -588,7 +622,7 @@ def _report_decision_sources(
                 f"so this run found none there: {failures[source]}",
             )
     skipped = [
-        f"{label.removeprefix('from ')} ({runtime[source].reason.rstrip('.')})"
+        f"{label.removeprefix('from ')} ({_aside(runtime[source].reason)})"
         for source, label in _DECISION_SOURCE_LABELS
         if source in not_run
     ]
@@ -619,8 +653,7 @@ def _decision_headline(report: Any) -> str:
     summary = ", ".join(found) if found else ""
     candidates = sum(bs.values())
     headline = (
-        f"→ {report.total_found} architectural decisions kept from "
-        f"{candidates} candidates"
+        f"→ {report.total_found} architectural decisions kept from {candidates} candidates"
         if candidates > report.total_found
         else f"→ {report.total_found} architectural decisions found"
     )

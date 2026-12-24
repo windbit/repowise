@@ -19,6 +19,7 @@ left out of the catalog.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,11 +96,14 @@ class Component:
     criticality: str | None = None
     tags: tuple[str, ...] = ()
     capability: str | None = None
-    #: "declared", or how a derived one was found: "service", "module", "directory".
+    #: "declared", or how a derived one was found: "service", "build-unit",
+    #: "module", "directory", or "repo" for one component covering a repo
+    #: nothing else divides.
     source: str = "declared"
     #: The catalog file a declared component came from.
     declared_in: str | None = None
-    #: Directory a derived component covers; files go to the deepest one.
+    #: Directory a derived component covers (``"."`` for the whole repo); files
+    #: go to the deepest one.
     root: str | None = None
 
     @property
@@ -163,6 +167,29 @@ def read_catalog(repo_root: Path | str) -> Catalog:
         catalog.sources.append(rel)
         parse_into(catalog, text, rel)
     return catalog
+
+
+#: How components are derived with no catalog. Bump it when derivation changes
+#: (``components.resolve``), so kept change evidence is resolved again.
+DERIVATION = "build-units-1"
+
+
+def catalog_digest(repo_root: Path | str) -> str:
+    """A digest of the catalog files as they are on disk; one value when there are none.
+
+    It also covers :data:`DERIVATION`, so components kept under an older way
+    of deriving them are resolved again on read.
+    """
+    digest = hashlib.sha256(DERIVATION.encode())
+    root = Path(repo_root)
+    for rel in CATALOG_FILES:
+        try:
+            data = (root / rel).read_bytes()
+        except OSError:
+            continue
+        digest.update(f"{rel}\0{len(data)}\0".encode())
+        digest.update(data)
+    return digest.hexdigest()[:16]
 
 
 def parse_into(catalog: Catalog, text: str, source: str) -> None:

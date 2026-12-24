@@ -9,7 +9,10 @@
       "is_api_contract": false,
       "is_entry_point": false,
       "is_manifest_entry": false,
-      "is_reachability_root": false
+      "is_reachability_root": false,
+      "is_application_main": false,
+      "extractor_name": null,
+      "extractor_version": null
     },
     "symbols": [
       {
@@ -29,7 +32,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -52,7 +58,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -64,6 +73,7 @@
       "testManyAsserts",
       "testFewAsserts"
     ],
+    "module_name": null,
     "export_aliases": {},
     "calls": [
       {
@@ -73,13 +83,19 @@
         "line": 4,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 93,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -88,13 +104,19 @@
         "line": 5,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 116,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -103,13 +125,19 @@
         "line": 6,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 139,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -118,13 +146,19 @@
         "line": 7,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 162,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -133,13 +167,19 @@
         "line": 8,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 185,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -148,13 +188,19 @@
         "line": 9,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 208,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -163,13 +209,19 @@
         "line": 10,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 231,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -178,13 +230,19 @@
         "line": 11,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 254,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -193,13 +251,19 @@
         "line": 12,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 277,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -208,13 +272,19 @@
         "line": 13,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 300,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -223,13 +293,19 @@
         "line": 14,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 323,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -238,13 +314,19 @@
         "line": 15,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 346,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -253,13 +335,19 @@
         "line": 16,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 369,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -268,13 +356,19 @@
         "line": 17,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 392,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -283,13 +377,19 @@
         "line": 18,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 415,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -298,13 +398,19 @@
         "line": 19,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 438,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -313,13 +419,19 @@
         "line": 23,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 487,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          "Int",
+          "Int"
+        ],
+        "argument_names": null,
+        "is_construction": false
       },
       {
         "target_name": "assertEquals",
@@ -328,13 +440,22 @@
         "line": 25,
         "argument_count": 2,
         "receiver_call": null,
+        "start_byte": 524,
         "scope_name": null,
         "edge_type": "calls",
         "supplied_props": null,
         "bare_name_fallback": false,
         "spawned": false,
-        "argument_types": null,
-        "argument_names": null
+        "program_call": false,
+        "argument_types": [
+          null,
+          "Int"
+        ],
+        "argument_names": [
+          "x",
+          null
+        ],
+        "is_construction": false
       }
     ],
     "heritage": [],
@@ -342,9 +463,13 @@
     "parse_errors": [],
     "content_hash": "6fd9c6b2f64866c9b0d313a968f4ec1aa7bfc785c0747d08c2f38136a8a39c24",
     "type_refs": [],
+    "type_mentions": [],
     "local_refs": [],
     "registrars": [],
-    "references": []
+    "references": [],
+    "schema_refs": [],
+    "grammar_missing": false,
+    "grammar_tag": "kotlin"
   },
   "kotlin/classes.kt": {
     "file_info": {
@@ -356,7 +481,10 @@
       "is_api_contract": false,
       "is_entry_point": false,
       "is_manifest_entry": false,
-      "is_reachability_root": false
+      "is_reachability_root": false,
+      "is_application_main": false,
+      "extractor_name": null,
+      "extractor_version": null
     },
     "symbols": [
       {
@@ -376,7 +504,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -399,7 +530,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -422,7 +556,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -445,7 +582,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -468,7 +608,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -491,7 +634,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -514,7 +660,10 @@
         "parent_name": "Cohesive",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -537,7 +686,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -560,7 +712,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -583,7 +738,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -606,7 +764,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -629,7 +790,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -652,7 +816,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -675,7 +842,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -698,7 +868,10 @@
         "parent_name": "Splintered",
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -710,6 +883,7 @@
       "Cohesive",
       "Splintered"
     ],
+    "module_name": null,
     "export_aliases": {},
     "calls": [],
     "heritage": [],
@@ -717,9 +891,13 @@
     "parse_errors": [],
     "content_hash": "f5b8dc95d44d79479fcd937c1ca83fa15379b2186287e9c988da8340cfc6cdb2",
     "type_refs": [],
+    "type_mentions": [],
     "local_refs": [],
     "registrars": [],
-    "references": []
+    "references": [],
+    "schema_refs": [],
+    "grammar_missing": false,
+    "grammar_tag": "kotlin"
   },
   "kotlin/nested.kt": {
     "file_info": {
@@ -731,7 +909,10 @@
       "is_api_contract": false,
       "is_entry_point": false,
       "is_manifest_entry": false,
-      "is_reachability_root": false
+      "is_reachability_root": false,
+      "is_application_main": false,
+      "extractor_name": null,
+      "extractor_version": null
     },
     "symbols": [
       {
@@ -751,7 +932,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -774,7 +958,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -797,7 +984,10 @@
         "parent_name": null,
         "is_exported_symbol": false,
         "is_declaration": false,
+        "is_synthesized": false,
         "type_parameter_count": null,
+        "explicit_interface": null,
+        "template_parameters": null,
         "extension_receiver": null,
         "written_receiver": null,
         "modifiers": [],
@@ -810,6 +1000,7 @@
       "shallow",
       "manyBranches"
     ],
+    "module_name": null,
     "export_aliases": {},
     "calls": [],
     "heritage": [],
@@ -817,8 +1008,12 @@
     "parse_errors": [],
     "content_hash": "2e83ad198d58c3bd478e4fdddcb511c6adcf5441506017a3b20b031001e22507",
     "type_refs": [],
+    "type_mentions": [],
     "local_refs": [],
     "registrars": [],
-    "references": []
+    "references": [],
+    "schema_refs": [],
+    "grammar_missing": false,
+    "grammar_tag": "kotlin"
   }
 }

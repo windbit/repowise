@@ -34,11 +34,17 @@ Dimensions:
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 from typing import Any, ClassVar
 
-from repowise.core.providers.embedding.base import resolve_embedding_timeout
+from repowise.core.providers.embedding.base import (
+    _l2_normalize,
+    _parse_dimensions_env,
+    _validate_dimensions,
+    client_for_kind,
+    resolve_embed_prefix,
+    resolve_embedding_timeout,
+)
 
 
 class OpenAIEmbedder:
@@ -162,7 +168,7 @@ class OpenAIEmbedder:
     def dimensions(self) -> int:
         return self._dimensions
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    async def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
         """Embed a batch of texts using OpenAI.
 
         Runs the synchronous SDK call in a thread pool to avoid blocking the
@@ -170,12 +176,23 @@ class OpenAIEmbedder:
 
         Args:
             texts: Non-empty list of strings to embed.
+            kind: ``"query"`` or ``"document"``. Prepends
+                ``REPOWISE_EMBED_QUERY_PREFIX`` / ``REPOWISE_EMBED_DOC_PREFIX``
+                (empty by default) to every text before sending — see
+                :func:`repowise.core.providers.embedding.base.resolve_embed_prefix`.
+                Inert against a model that doesn't need directional framing;
+                required for one (like Nemotron-3-Embed) that does and never
+                applies it server-side.
 
         Returns:
             List of L2-normalized float vectors.
         """
         if not texts:
             return []
+
+        prefix = resolve_embed_prefix(kind)
+        if prefix:
+            texts = [f"{prefix}{t}" for t in texts]
 
         model = self._model
         timeout = self._timeout
@@ -196,7 +213,8 @@ class OpenAIEmbedder:
             create_kwargs: dict[str, Any] = {"model": model, "input": texts}
             if request_dimensions is not None:
                 create_kwargs["dimensions"] = request_dimensions
-            response = self._client.embeddings.create(**create_kwargs)  # type: ignore[union-attr]
+            client = client_for_kind(self._client, kind)
+            response = client.embeddings.create(**create_kwargs)  # type: ignore[union-attr]
             raw_vectors = [list(item.embedding) for item in response.data]
             widths = {len(v) for v in raw_vectors}
             if widths and widths != {expected_dimensions}:
@@ -232,29 +250,3 @@ class OpenAIEmbedder:
             return [_l2_normalize(v) for v in raw_vectors]
 
         return await asyncio.to_thread(_embed_sync)
-
-
-def _validate_dimensions(value: int) -> int:
-    """Raise the one message every bad width — explicit or from env — shares."""
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("dimensions must be a positive integer")
-    return value
-
-
-def _parse_dimensions_env(raw: str) -> int:
-    """Parse an env var's dimensions value, or raise the same message a bad
-    explicit ``dimensions=`` / ``declared_dimensions=`` does.
-    """
-    try:
-        parsed = int(raw)
-    except ValueError:
-        raise ValueError("dimensions must be a positive integer") from None
-    return _validate_dimensions(parsed)
-
-
-def _l2_normalize(vec: list[float]) -> list[float]:
-    """L2-normalize a vector to unit length (cosine similarity = dot product)."""
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm == 0.0:
-        norm = 1.0
-    return [x / norm for x in vec]

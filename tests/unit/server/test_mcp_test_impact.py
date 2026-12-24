@@ -100,6 +100,7 @@ class _FakeEnricher:
     def __init__(self, links: list[ContractLink]) -> None:
         # One dict per link, built once: the helper deduplicates by identity.
         self._by_provider: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.contract_links = [link.to_dict() for link in links]
         for link in links:
             key = (link.provider_repo, link.provider_file)
             self._by_provider.setdefault(key, []).append(link.to_dict())
@@ -349,6 +350,14 @@ async def test_no_link_for_the_changed_file_is_named_not_silent(workspace: Path)
     assert result.recommendations == []
 
 
+async def test_an_empty_link_map_says_it_cannot_tell(workspace: Path) -> None:
+    """No link anywhere is "could not determine", not "nothing consumes this file"."""
+    with _in_workspace(workspace, _FakeEnricher([])):
+        result = await cross_repo_tests("backend", [PROVIDER_FILE])
+    assert result is not None
+    assert result.summary["reason"] == "no_contract_links"
+
+
 async def test_a_failed_join_names_itself_on_every_row(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -399,11 +408,11 @@ async def test_the_consumer_index_is_opened_once_and_released(workspace: Path) -
 
 
 async def test_a_closed_cache_answers_again_on_the_next_call(workspace: Path) -> None:
-    """Closing releases the sessions and the lock; the next call rebuilds both."""
+    """Closing releases the sessions; the next call opens them again."""
     with _in_workspace(workspace, _FakeEnricher([BOUND])):
         first = await cross_repo_tests("backend", [PROVIDER_FILE])
         await close_test_impact_indexes()
-        assert _state._test_impact_lock is None
+        assert _state._test_impact_indexes == {}
         again = await cross_repo_tests("backend", [PROVIDER_FILE])
     assert first is not None and again is not None
     assert [r.test_id for r in again.recommendations] == [

@@ -11,9 +11,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from repowise.core.attribution import attribution_enabled
+from repowise.core.changes.briefing import DEPTHS, SINCE, WINDOW_DAYS
+from repowise.core.changes.briefing import Request as BriefingRequest
+from repowise.core.changes.briefing import briefing as change_briefing
 from repowise.core.changes.collect import (
     build_stored_evidence,
     cached_evidence,
+    components_stale,
     evidence_summary,
     keep_outcomes,
     list_needing_attention,
@@ -21,17 +25,22 @@ from repowise.core.changes.collect import (
     outcomes_key,
     outcomes_stale,
     save_evidence,
+    with_current_components,
     with_item,
 )
 from repowise.core.changes.evidence import ChangeEvidence, item_line
 from repowise.core.changes.record import change_record
+from repowise.core.changes.summary import start_if_missing, summaries_for
 from repowise.core.persistence import crud
+from repowise.core.persistence.crud.issue_links import record_linked_issues
 from repowise.core.persistence.database import get_session
 from repowise.core.suspects import Symptom
 from repowise.core.suspects.index import find_suspects
+from repowise.server.auth import read_route
 from repowise.server.deps import get_db_session, resolve_request_session_factory, verify_api_key
 from repowise.server.routers._history_filters import HistoryParams, history_params
 from repowise.server.schemas.changes import (
+    ChangeBriefingResponse,
     ChangeEvidenceSummary,
     ChangeListResponse,
     ChangeRecord,
@@ -116,9 +125,12 @@ async def list_changes(
     else:
         rows, total = await crud.list_changes(session, repo_id, where, limit=limit, offset=offset)
     health = await change_health(session, repo_id, [_inputs(r) for r in rows], stamp)
+    summaries = await summaries_for(session, repo_id, [r.head_sha for r in rows])
+    await _summarise_missing(session, repo_id)
     items = []
     for r in rows:
-        item = summary_from_record(change_record(r, attribution=attribution))
+        record = change_record(r, attribution=attribution, summary=summaries.get(r.head_sha))
+        item = summary_from_record(record)
         item.health = rollup_response(health[r.change_id].rollup)
         item.touches_hotspot = health[r.change_id].touches_hotspot
         if evidence:
@@ -137,6 +149,13 @@ async def list_changes(
         attribution=attribution,
         checklists_built=checklists,
     )
+
+
+async def _summarise_missing(session: AsyncSession, repo_id: str) -> None:
+    """Start the background summaries an ``init`` left to its first reader."""
+    repo = await crud.get_repository(session, repo_id)
+    if repo is not None:
+        await start_if_missing(session, repo_id, repo.local_path)
 
 
 def _change_filter(params: HistoryParams, **narrow: str | None) -> crud.ChangeFilter:
@@ -174,6 +193,55 @@ async def changes_summary(
     return period_response(summary, params.since, params.until)
 
 
+@router.get("/{repo_id}/changes/briefing", response_model=ChangeBriefingResponse)
+async def changes_briefing(
+    request: Request,
+    repo_id: str,
+    window: str = Query("7d", description="7d | 30d | since (with ``since``)"),
+    since: str | None = Query(None, description="ISO 8601 start of a ``since`` window"),
+    after: str | None = Query(
+        None,
+        description="A ``since`` window's cursor (``window.cursor`` of an earlier briefing):"
+        " the changes stored after it, whatever their merge time; ``since`` is then for display",
+    ),
+    depth: str = Query("plain", description="plain | technical"),
+    session: AsyncSession = Depends(get_db_session),
+) -> ChangeBriefingResponse:
+    """What changed in a window, its components ranked against each other.
+
+    Answers at once with what is ready. Structure still to read and prose
+    still to write carry on in the background: ``coverage.structure_pending``
+    and ``prose_status: "writing"`` say so, and a later request reads them.
+    """
+    if window not in (*WINDOW_DAYS, SINCE):
+        raise HTTPException(
+            status_code=422, detail=f"window must be one of {[*WINDOW_DAYS, SINCE]}"
+        )
+    if depth not in DEPTHS:
+        raise HTTPException(status_code=422, detail=f"depth must be one of {list(DEPTHS)}")
+    start = _when(since, "since")
+    if (start is None) == (window == SINCE):
+        raise HTTPException(
+            status_code=422, detail="a since window needs since, and since needs window=since"
+        )
+    try:
+        req = BriefingRequest(window=window, since=start, depth=depth, after=after)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    repo = await crud.get_repository(session, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    # The prose is written over the change summaries: start the ones an init
+    # left missing, and the prose waits for that run (not written twice).
+    await start_if_missing(session, repo_id, repo.local_path)
+    out = await change_briefing(
+        resolve_request_session_factory(request), repo_id, repo.local_path, req
+    )
+    if out is None:
+        raise HTTPException(status_code=404, detail="No changes indexed")
+    return ChangeBriefingResponse(**out)
+
+
 @router.get("/{repo_id}/changes/{change_id}", response_model=ChangeRecord)
 async def get_change(
     request: Request,
@@ -190,19 +258,27 @@ async def get_change(
     row = await crud.get_change(session, repo_id, change_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Change not found")
-    record = change_record(row, attribution=attribution)
+    summary = (await summaries_for(session, repo_id, [row.head_sha])).get(row.head_sha)
+    if summary is None:
+        await _summarise_missing(session, repo_id)
+    record = change_record(row, attribution=attribution, summary=summary)
+    record["headline"] = (summary or {}).get("headline")
+    record["metadata"]["linked_issues"] = await record_linked_issues(session, repo_id, record)
     record["health"], record["touches_hotspot"] = await change_detail_health(
         session, repo_id, _inputs(row), await current_stamp(session, repo_id)
     )
     if evidence:
         kept = None if refresh else cached_evidence(row)
         repo = await crud.get_repository(session, repo_id)
-        # A kept checklist is current but for ``outcomes``, which follows HEAD.
+        # A kept checklist is current but for ``outcomes``, which follows HEAD,
+        # and components, which follow the catalog.
         task = None
         factory = resolve_request_session_factory(request)
         if kept is None:
             task = _build(factory, repo_id, row.change_id, repo.local_path)
-        elif await outcomes_stale(repo.local_path, kept):
+        elif await outcomes_stale(repo.local_path, kept) or await components_stale(
+            repo.local_path, kept
+        ):
             task = _build(factory, repo_id, row.change_id, repo.local_path, kept)
         if task is not None:
             try:
@@ -255,14 +331,20 @@ async def _build_and_keep(factory: Any, repo_id: str, change_id: str, root: str)
 async def _outcomes_and_keep(
     factory: Any, repo_id: str, change_id: str, root: str, kept: ChangeEvidence
 ) -> ChangeEvidence:
-    """Read the outcomes item, then merge only it into what is stored by then."""
+    """Read the outcomes item, then merge only it into what is stored by then;
+    then resolve components again if the catalog changed."""
     key = await outcomes_key(root)
     async with get_session(factory) as session:
         row = await crud.get_change(session, repo_id, change_id)
         item = await outcomes_item(session, repo_id, root, row, key)
     async with get_session(factory) as session:
         merged = await keep_outcomes(session, repo_id, change_id, item)
-    return merged or with_item(kept, item)
+    async with get_session(factory) as session:
+        row = await crud.get_change(session, repo_id, change_id)
+        current = merged or with_item(kept, item)
+        if row is None:  # deleted meanwhile
+            return current
+        return await with_current_components(session, repo_id, root, row, current)
 
 
 def _when(value: str | None, field: str) -> datetime | None:
@@ -276,6 +358,7 @@ def _when(value: str | None, field: str) -> datetime | None:
 
 
 @router.post("/{repo_id}/suspects", response_model=SuspectsResponse)
+@read_route
 async def rank_suspects(
     repo_id: str,
     body: SuspectsRequest,
