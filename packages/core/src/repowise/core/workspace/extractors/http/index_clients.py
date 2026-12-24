@@ -173,6 +173,50 @@ def _within(ranges: list[tuple[int, int]], line: int) -> bool:
     return any(start <= line <= end for start, end in ranges)
 
 
+# ``def call(path, ...)``: the first parameter a Python wrapper puts in its URL.
+_PY_DEF_RE = re.compile(r"\bdef\s+(?P<name>\w+)\s*\(\s*(?:(?:self|cls)\s*,\s*)?(?P<param>[A-Za-z_]\w*)")
+_PY_FSTRING_HOLE_RE = re.compile(r"\{([^{}]+)\}")
+
+
+def _python_url_prefixes(body: str, param: str) -> set[str]:
+    """What *body* puts in front of *param* in the URLs it builds: ``f"{BASE}{path}"``, ``BASE + path``."""
+    found: set[str] = set()
+    for m in re.finditer(r"""\bf(?P<q>["'])(?P<head>(?:(?!(?P=q)).)*?)\{\s*""" + re.escape(param) + r"""\s*\}""", body):
+        head = m.group("head")
+        # Only infer a bare base here. A fixed path between the base and
+        # parameter may be a mount; retain the caller's router-relative path.
+        if _PY_FSTRING_HOLE_RE.fullmatch(head.rstrip('/')) or head.startswith(('http://', 'https://')):
+            found.add(_PY_FSTRING_HOLE_RE.sub(lambda hole: "${" + hole.group(1).strip() + "}", head).rstrip("/"))
+    for m in re.finditer(r"(?<![\w.])(?P<base>[A-Za-z_][\w.]*)\s*\+\s*" + re.escape(param) + r"\b", body):
+        found.add("${" + m.group("base") + "}")
+    found.discard("")
+    return found
+
+
+def python_wrapper_prefixes(
+    content: str, symbols: Sequence[IndexedSymbol], confirmed: set[str]
+) -> dict[str, str]:
+    """``{wrapper name: prefix}`` for each confirmed Python wrapper whose body puts a base before its path.
+
+    ``async def neko_call(path): ... session.request(m, f"{NEKO_URL}{path}")``
+    sends every call to ``NEKO_URL``, so a caller's ``neko_call("/api/sessions")``
+    is a request to that base and not a bare path. A wrapper whose bodies name
+    two prefixes is left out.
+    """
+    lines = content.split("\n")
+    found: dict[str, set[str]] = {}
+    for symbol in symbols:
+        if symbol.name not in confirmed or symbol.kind not in {"function", "method"}:
+            continue
+        text = "\n".join(lines[symbol.start_line - 1 : symbol.end_line])
+        head = _PY_DEF_RE.search(text)
+        if head is None or head.group("name") != symbol.name:
+            continue
+        body = text[head.end() :]
+        found.setdefault(symbol.name, set()).update(_python_url_prefixes(body, head.group("param")))
+    return {name: next(iter(prefixes)) for name, prefixes in found.items() if len(prefixes) == 1}
+
+
 def extract_consumers(
     ctx: ScanContext,
     symbols: Sequence[IndexedSymbol],
@@ -222,6 +266,7 @@ def extract_consumers(
     declarations = _declaration_sites(symbols)
     fields = None if is_python else FieldScope(strings)
     prefixes = wrapper_prefixes(content, confirmed, strings, fields) if fields else {}
+    python_prefixes = python_wrapper_prefixes(content, symbols, confirmed) if is_python else {}
 
     # Pass 1: every call site of a confirmed wrapper, split into resolved
     # (concrete literal) and unresolved. The set of wrappers proven to take a
@@ -268,6 +313,8 @@ def extract_consumers(
             # The base a class field or the wrapper's own body adds; one that
             # does not resolve leaves the call unresolved, not matched bare.
             url = based_url(url, "" if is_sink_call else prefixes.get(name, ""), fields)
+        elif url is not None and not is_sink_call and name in python_prefixes:
+            url = join_base(python_prefixes[name], url)
         if url is None:
             # The wrapper's own plumbing — ``fetch(path)`` inside the very
             # function that wraps it — is not a lost endpoint. Whatever flows

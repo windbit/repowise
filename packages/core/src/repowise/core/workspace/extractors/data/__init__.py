@@ -94,7 +94,33 @@ class DataExtractor(DialectExtractor):
         if engine:
             for c in contracts:
                 c.meta.setdefault("embedded", engine)
+        else:
+            _tag_readers_of_embedded_tables(contracts)
         return contracts
+
+
+def _tag_readers_of_embedded_tables(contracts: list[Contract]) -> None:
+    """Tag a reader in a file that opens no database with its repo's embedded table's engine.
+
+    A repo opens SQLite in one module and queries it from helpers, so those
+    readers carry no tag of their own. When another file of the repo reads the
+    same table from an embedded database and the repo declares the table on no
+    server, the helpers read that file. A table the repo also declares on a
+    server keeps the per-file tag: the name may mean either database.
+    """
+    engines: dict[str, str] = {}
+    on_server: set[str] = set()
+    for c in contracts:
+        table = c.meta.get("table")
+        engine = c.meta.get("embedded")
+        if engine and c.role == "consumer":
+            engines.setdefault(table, engine)
+        elif c.role == "provider" and not engine:
+            on_server.add(table)
+    for c in contracts:
+        table = c.meta.get("table")
+        if c.role == "consumer" and table in engines and table not in on_server:
+            c.meta.setdefault("embedded", engines[table])
 
 
 __all__ = [

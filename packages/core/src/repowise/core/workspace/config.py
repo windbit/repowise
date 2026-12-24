@@ -166,6 +166,8 @@ class ContractConfig:
     # Extra glob patterns (added to the built-in test/spec defaults) whose files
     # are skipped during contract extraction.
     exclude_globs: list[str] = field(default_factory=list, metadata=_EXTRACTION)
+    # Deployment tooling can consume production tables even outside app code.
+    data_tooling_repos: list[str] = field(default_factory=list, metadata=_EXTRACTION)
     # A directory name matching this regex (in full, ignoring case) marks a .NET
     # project whose types are MassTransit message contracts.
     contract_project_pattern: str = field(
@@ -192,6 +194,8 @@ class ContractConfig:
             d["service_bases"] = dict(self.service_bases)
         if self.exclude_globs:
             d["exclude_globs"] = list(self.exclude_globs)
+        if self.data_tooling_repos:
+            d["data_tooling_repos"] = list(self.data_tooling_repos)
         if self.contract_project_pattern != DEFAULT_CONTRACT_PROJECT_PATTERN:
             d["contract_project_pattern"] = self.contract_project_pattern
         return d
@@ -209,6 +213,7 @@ class ContractConfig:
             manual_links=manual,
             service_bases={str(k): str(v) for k, v in data.get("service_bases", {}).items()},
             exclude_globs=[str(g) for g in data.get("exclude_globs", [])],
+            data_tooling_repos=[str(alias) for alias in data.get("data_tooling_repos", [])],
             contract_project_pattern=_valid_pattern(data.get("contract_project_pattern")),
         )
 

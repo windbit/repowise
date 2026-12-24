@@ -74,7 +74,10 @@ MATCHERS: dict[str, TypeMatcher] = {
         keys=topic.matching_keys,
     ),
     "data": TypeMatcher(
-        accepts=data.accepts, passes=(data.shared_table_pass, data.qualified_table_pass)
+        deferred=data.is_deferred,
+        accepts=data.accepts,
+        own_service_first=data.reads_own_database,
+        passes=(data.table_pass, data.shared_table_pass, data.qualified_table_pass),
     ),
 }
 

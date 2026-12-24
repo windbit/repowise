@@ -781,7 +781,14 @@ class _RepowiseMCP(FastMCP):
         await self._serve_http(self.sse_app(mount_path))
 
     async def run_streamable_http_async(self) -> None:  # type: ignore[override]
-        await self._serve_http(self.streamable_http_app())
+        app = self.streamable_http_app()
+        if not self.settings.stateless_http:
+            await self._serve_http(app)
+            return
+        # Stateless transports end after each POST. Keep the shared index alive
+        # between requests, without retaining any client's HTTP session.
+        async with self._mcp_server.lifespan(self._mcp_server):
+            await self._serve_http(app)
 
     async def _serve_http(self, app: Any) -> None:
         """The SDK's uvicorn run, with proxy headers off: the keyless gate
@@ -954,6 +961,7 @@ def _readable(principal: Any) -> Callable[[str], bool] | None:
 mcp = _RepowiseMCP(
     "repowise",
     instructions=server_instructions(None),
+    stateless_http=os.environ.get("REPOWISE_STATELESS_HTTP") == "1",
     lifespan=_lifespan,
 )
 mcp._mcp_server.notification_handlers[mcp_types.RootsListChangedNotification] = (

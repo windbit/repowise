@@ -28,6 +28,7 @@ from .paths import (
     strip_leading_base_expr,
     strip_trailing_query_expr,
     trailing_glued_name,
+    unresolved_host_expression,
 )
 
 if TYPE_CHECKING:
@@ -153,6 +154,8 @@ def build_consumer_contract(
     host = absolute_host(url)
     path = extract_path_from_url(url)
     path, base_token = strip_leading_base_expr(path)
+    if host is None and not base_token:
+        base_token = unresolved_host_expression(url)
     if "${" in path:
         path = flatten_interpolations(path)
     if offset is not None and ctx.suffix in JS_TS:

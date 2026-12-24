@@ -46,3 +46,19 @@ async def test_a_session_after_the_last_one_closed_brings_the_state_up_again(sha
     async with server.lifespan(server):
         pass
     assert lifespan_log == ["up", "down", "up", "down"]
+
+
+@pytest.mark.asyncio
+async def test_stateless_http_keeps_the_index_between_calls(shared) -> None:
+    server, log = shared
+
+    async def serve(app):
+        for _ in range(2):
+            async with server.lifespan(server):
+                assert log == ['up']
+        assert log == ['up']
+
+    gateway = SimpleNamespace(settings=SimpleNamespace(stateless_http=True), _mcp_server=server,
+                              streamable_http_app=object, _serve_http=serve)
+    await _server._RepowiseMCP.run_streamable_http_async(gateway)
+    assert log == ['up', 'down']

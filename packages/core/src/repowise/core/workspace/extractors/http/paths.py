@@ -140,12 +140,32 @@ def absolute_host(url: str) -> str | None:
     if after is None:
         return None
     authority = after.split("/", 1)[0]
-    if "$" in authority or "{" in authority:
+    host_part = authority if authority.startswith("[") else authority.split(":", 1)[0]
+    if "$" in host_part or "{" in host_part:
         return None  # the host is itself an unresolved expression, not a literal
     if authority.startswith("["):
         host, closing, _ = authority[1:].partition("]")
         return host.lower() if closing and host else None
-    return authority.split(":", 1)[0].lower() or None
+    return host_part.lower() or None
+
+
+_WHOLE_HOLE_RE = re.compile(r"^\$\{([^{}]+)\}$")
+
+
+def unresolved_host_expression(url: str) -> str:
+    """The expression an absolute URL's whole host is, ``""`` for any other URL.
+
+    ``http://${host}:${port}/v1/x`` gives ``host``: the call goes to a host the
+    code builds at run time, which no workspace repo is placed by. A host with a
+    literal part (``${tenant}.example.com``) is no such expression, and a port
+    that is a hole (``http://backend:${PORT}``) leaves the host literal.
+    """
+    after = _after_authority(url)
+    if after is None:
+        return ""
+    host_part = after.split("/", 1)[0].split(":", 1)[0]
+    hole = _WHOLE_HOLE_RE.match(host_part)
+    return hole.group(1).strip() if hole else ""
 
 
 # A leading base/host placeholder in a consumer URL, e.g. ``${API_BASE}/users``
@@ -230,15 +250,28 @@ def trailing_glued_name(path: str) -> str | None:
 
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_QUOTE_RE = re.compile(r"['\"`]")
+# ``resolveOrigin(origin)``: a call of a named function, its arguments after the name.
+_CALL_EXPRESSION_RE = re.compile(r"^\s*(?P<callee>[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\((?P<args>.*)\)\s*$", re.DOTALL)
+# Functions that read a setting by name (``getenv(API_URL)``): the name argument is the base.
+_SETTING_READERS = frozenset({"get", "getenv", "env", "environ", "config", "getproperty"})
 
 
 def base_token_identifier(base_token: str) -> str:
     """Reduce a base expression to its trailing identifier for config lookup.
 
     ``import.meta.env.VITE_API_URL`` -> ``VITE_API_URL``; ``process.env.API_BASE``
-    -> ``API_BASE``; ``apiUrl`` -> ``apiUrl``. Empty when the token holds no
+    -> ``API_BASE``; ``apiUrl`` -> ``apiUrl``. A call of a named function is that
+    function (``accountOrigin(origin)`` -> ``accountOrigin``): its argument is the
+    input to the base, not the base. A setting reader takes its argument, and a
+    quoted argument is the setting's name. Empty when the token holds no
     identifier (e.g. a bare string concatenation).
     """
+    call = _CALL_EXPRESSION_RE.match(base_token)
+    if call is not None:
+        callee = call.group("callee").replace(" ", "").rpartition(".")[2]
+        if callee.lower() not in _SETTING_READERS and not _QUOTE_RE.search(call.group("args")):
+            return callee
     ids = _IDENTIFIER_RE.findall(base_token)
     return ids[-1] if ids else ""
 
