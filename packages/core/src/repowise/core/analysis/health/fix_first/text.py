@@ -10,6 +10,7 @@ sentence, never a percentile.
 from __future__ import annotations
 
 import posixpath
+import re
 
 from ..perf.actionability import BOUNDARY_NOUN
 from ..refactoring.render import brief
@@ -38,6 +39,7 @@ PROBLEM: dict[str, str] = {
     "error_handling": "handles an exception in a way that can hide a failure",
     "coverage_gap": "has low measured test coverage",
     "untested_hotspot": "changes often and has low measured test coverage",
+    "untested_complexity": "is complex and little of it runs under test",
     "function_hotspot": "is complex and keeps changing",
     "split_file": "holds several loosely related parts in one file",
     "break_cycle": "sits in an import cycle",
@@ -58,6 +60,7 @@ FINDING_TITLE: dict[str, str] = {
     "error_handling": "Fix the exception handling in {where}",
     "coverage_gap": "Add tests for {where}",
     "untested_hotspot": "Add tests for {where}",
+    "untested_complexity": "Test the branches of {where}",
     "function_hotspot": "Simplify {where}, which keeps changing",
 }
 
@@ -92,6 +95,11 @@ PERF_SHAPE: dict[str, tuple[str, str, str]] = {
         "{name} reads every row and reduces them in memory",
         "rows the database could have reduced, read on every call",
     ),
+    "measured_hotspot": (
+        "Speed up {name}",
+        "a measured run spends a large share of its own time in {name}",
+        "self time a measured run spent here, with the libraries it calls",
+    ),
 }
 
 #: How a verify block found its tests, completing "reaches the changed code ...".
@@ -111,6 +119,7 @@ FIX_STRATEGY: dict[str, str] = {
     "replace_membership_collection": "Use a set or dict for the membership test",
     "buffer_string_accumulation": "Collect the pieces in a list and join them once",
     "push_reduction_into_query": "Let the query do the reduction",
+    "reduce_measured_self_time": "Find and cut the work a measured run spends here",
 }
 
 
@@ -147,6 +156,41 @@ def short_symbol(symbol: str | None) -> str | None:
     return symbol.rsplit("::", 1)[-1] if symbol else None
 
 
+#: The names the complexity walk gives a function with none of its own:
+#: ``<anonymous>`` and ``<anonymous@118>`` (``complexity.ast_utils``).
+_ANONYMOUS = re.compile(r"<anonymous(?:@(\d+))?>")
+
+
+def subject(symbol: str | None, path: str, line: int | None = None) -> str:
+    """The function a reader is pointed at: its short name, an unnamed one by
+    where it starts (``the function at SlotEntry.ts:169``), else the file."""
+    short = short_symbol(symbol)
+    if not short:
+        return basename(path)
+    anonymous = _ANONYMOUS.fullmatch(short.rsplit(".", 1)[-1])
+    if anonymous is None:
+        return short
+    if anonymous.group(1):
+        return f"{UNNAMED[0]}{basename(path)}:{anonymous.group(1)}"
+    # A bare ``<anonymous>`` carries no start line: a finding's own line may sit
+    # inside the function (a condition, a loop), so it is only "near".
+    if line:
+        return f"{UNNAMED[1]}{basename(path)}:{line}"
+    return f"{UNNAMED[2]}{basename(path)}"
+
+
+#: How :func:`subject` opens for an unnamed function, so a sentence that
+#: starts with one can capitalise it (a real name keeps its own case).
+UNNAMED = ("the function at ", "the function near ", "a function in ")
+
+
+def sentence(subject_first: str) -> str:
+    """*subject_first* with an unnamed function's article capitalised."""
+    if subject_first.startswith(UNNAMED):
+        return subject_first[:1].upper() + subject_first[1:]
+    return subject_first
+
+
 def basename(path: str) -> str:
     return posixpath.basename(path) or path
 
@@ -173,7 +217,8 @@ def perf_cost(
 
     One function so the Fix-first item and the performance drawer say the same
     thing about the same cause. The gain names the repeated work, never a time
-    saving: nothing here was measured running.
+    saving: a static cause was never measured running, and a measured hotspot's
+    saving depends on the change.
     """
     noun = BOUNDARY_NOUN.get(boundary or "")
     call = f"{noun} call" if noun else "costly call"
@@ -350,7 +395,7 @@ def history_fact(marker: str, details: dict, function: str | None = None) -> str
     if marker == "code_age_volatility":
         return "old code that still changes often"
     if marker == "stale_governance":
-        return "a decision that covers it is out of date"
+        return "a decision that covers it predates changes to the files it governs"
     if marker == "contradictory_decision":
         return "decisions that cover it disagree"
     return None

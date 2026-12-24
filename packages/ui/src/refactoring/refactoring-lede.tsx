@@ -81,7 +81,7 @@ function LedeChips({
         <button
           type="button"
           onClick={onSeeStructural}
-          className="rounded text-xs text-[var(--color-accent-primary)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent-primary)]"
+          className="rounded text-xs text-[var(--color-accent-primary)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-focus-ring)]"
         >
           See the{" "}
           <span className="font-mono tabular-nums">{formatNumber(structuralShown)}</span>{" "}
@@ -141,7 +141,9 @@ export function RefactoringLede({
       unit={
         files
           ? `one per file, across ${plural(files, "file", "files")}` +
-            (counts ? `; ${formatNumber(counts.eligible)} worth doing first` : "")
+            // The plans Fix first takes, the board's own count: "worth doing
+            // first" is Fix first's due items, a count of a different unit.
+            (counts ? `; ${formatNumber(counts.eligible)} in the Fix first queue` : "")
           : undefined
       }
       action={action}

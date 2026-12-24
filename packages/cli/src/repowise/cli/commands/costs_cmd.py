@@ -103,34 +103,22 @@ def costs_command(
         no_workspace_flag=no_workspace,
         repo_alias=repo_alias,
     )
-    target.notice(notices, command="costs")
 
     # Parsed before the early returns below so ``since`` has one type in every
     # json payload: an ISO string normalised by the parser, never the raw
     # argument on one path and the normalised form on another.
     since_dt = _parse_date(since)
 
-    # Resolve which repo paths to query
-    repo_paths: list[Path] = []
-    if target.is_workspace:
+    # Resolve which repo paths to query: every member with --all, else one.
+    labels: dict[Path, str]
+    if target.is_workspace and show_all:
         assert target.ws_root is not None and target.ws_config is not None
-        if show_all:
-            repo_paths = [
-                (target.ws_root / e.path).resolve() for e in target.ws_config.repos
-            ]
-        elif target.repo_filter is not None:
-            picked = target.resolve_repo_alias(target.repo_filter)
-            if picked is None:
-                raise click.ClickException(f"Unknown repo alias: {target.repo_filter}")
-            repo_paths = [picked]
-        else:
-            primary = target.primary_path()
-            if primary is None:
-                raise click.ClickException("Workspace has no primary repo configured.")
-            repo_paths = [primary]
+        target.notice(notices, command="costs")
+        labels = {(target.ws_root / e.path).resolve(): e.alias for e in target.ws_config.repos}
+        repo_paths = list(labels)
     else:
-        assert target.repo_path is not None
-        repo_paths = [target.repo_path]
+        labels = {}
+        repo_paths = [target.narrow(notices, command="costs")]
 
     # Filter to repos that have a .repowise/ — otherwise the cost query
     # would just return an empty result and confuse the user.
@@ -150,8 +138,12 @@ def costs_command(
             )
         return
     if len(valid_paths) < len(repo_paths):
-        missing = [p.name for p in repo_paths if p not in valid_paths]
-        notices.print(f"[yellow]Skipping unindexed repos: {', '.join(missing)}[/yellow]")
+        missing = [labels.get(p, p.name) for p in repo_paths if p not in valid_paths]
+        from rich.markup import escape
+
+        notices.print(
+            f"[yellow]Skipping unindexed repos: {', '.join(escape(m) for m in missing)}[/yellow]"
+        )
 
     # Aggregate cost rows across every selected repo. For single-repo this
     # is the original behavior; for --all it sums per group across repos.

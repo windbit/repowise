@@ -37,6 +37,19 @@
   (formal_parameter_list) @symbol.params
 ) @symbol.def
 
+; Capture the last identifier before the parameters once per constructor.
+(constructor_signature
+  (identifier) @symbol.name . (formal_parameter_list)
+) @symbol.def
+
+(factory_constructor_signature
+  (identifier) @symbol.name . (formal_parameter_list)
+) @symbol.def
+
+(constant_constructor_signature
+  (identifier) @symbol.name . (formal_parameter_list)
+) @symbol.def
+
 (getter_signature
   (identifier) @symbol.name
 ) @symbol.def
@@ -119,6 +132,95 @@
 ; Method call on this: this.method(args)
 (_
   (this) @call.receiver
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier) @call.target
+    )
+  )
+  .
+  (selector
+    (argument_part
+      (arguments) @call.arguments
+    )
+  ) @call.site
+)
+
+; Method call on a field path: a.f.m(args) / a.f1.f2.m(args) / this.f.m(args),
+; up to three fields (the resolver's chain bound). Every link before the method
+; is a plain `.name` selector, so a call, an index or a `?.` hop in the run
+; matches none of these. The parser reads the field names off the siblings
+; between the head and the method's selector.
+(_
+  [(identifier) (this)] @call.receiver
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier) @call.target
+    )
+  )
+  .
+  (selector
+    (argument_part
+      (arguments) @call.arguments
+    )
+  ) @call.site
+)
+
+(_
+  [(identifier) (this)] @call.receiver
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier) @call.target
+    )
+  )
+  .
+  (selector
+    (argument_part
+      (arguments) @call.arguments
+    )
+  ) @call.site
+)
+
+(_
+  [(identifier) (this)] @call.receiver
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
+  .
+  (selector
+    (unconditional_assignable_selector
+      (identifier)
+    )
+  )
   .
   (selector
     (unconditional_assignable_selector

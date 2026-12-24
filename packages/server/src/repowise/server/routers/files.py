@@ -14,16 +14,18 @@ import bisect
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from repowise.core.analysis.dead_code.deletion_gate import effective_safe_to_delete
+from repowise.core.analysis.dead_code.serving import is_safe, serve_findings
 from repowise.core.analysis.finding_registry import excluded_types, split_gated
 from repowise.core.analysis.health.aggregation import NLOC_NULL_REASON
 from repowise.core.analysis.health.signals import file_signals
 from repowise.core.analysis.health.trends import file_trend
+from repowise.core.analysis.patch_coverage import file_on_disk_freshness
 from repowise.core.attribution import attribution_enabled
+from repowise.core.exclusion import build_exclude_spec, node_is_excluded
 from repowise.core.ids import is_external
 from repowise.core.ingestion.models import FILE_DEPENDENCY_EDGE_TYPES
 from repowise.core.persistence import crud
@@ -35,7 +37,7 @@ from repowise.core.persistence.models import (
     Page,
     WikiSymbol,
 )
-from repowise.server.deps import get_db_session, verify_api_key
+from repowise.server.deps import cross_repo_cut_inputs, get_db_session, verify_api_key
 from repowise.server.mcp_server._graph_utils import parse_community_meta
 from repowise.server.routers.code_health import (
     _file_signals_to_dict,
@@ -46,13 +48,30 @@ from repowise.server.routers.code_health import (
     _score_breakdown_from_findings,
 )
 from repowise.server.routers.git import _hotspot_from_row
+from repowise.server.schemas.files import PinDocResponse
 from repowise.server.schemas.git import file_attribution_fields
+from repowise.server.services.document_symbols import DOCUMENT_SYMBOL_LIMIT, load_document_symbols
 
 router = APIRouter(
     prefix="/api/repos",
     tags=["files"],
     dependencies=[Depends(verify_api_key)],
 )
+
+
+def _partner_path(partner: Any) -> str | None:
+    """The file path a co-change partner record names, if it names one.
+
+    Records carry ``file_path`` (``path`` on older rows); a bare string is a
+    path already. ``None`` when the entry names no file, so the caller keeps
+    a record it cannot judge rather than dropping data on a shape guess.
+    """
+    if isinstance(partner, str):
+        return partner
+    if isinstance(partner, dict):
+        path = partner.get("file_path") or partner.get("path")
+        return path if isinstance(path, str) else None
+    return None
 
 
 def _json_or(raw: str | None, default: Any) -> Any:
@@ -164,9 +183,18 @@ async def files_index(
     # page behind it, so its row rendered as a wall of em-dashes linking to a
     # 404. Dropped before the percentile is taken, so ranking a file against a
     # node the reader can never open cannot skew where it lands.
+    # Files the repo rules exclude are stale rows the same way: the file was
+    # tracked, then added to `.gitignore` (or `exclude_patterns`), and the
+    # index was never rebuilt. Dropped with the external/framework nodes, so
+    # neither the rows, `total`, `languages` nor the percentile sees them.
+    exclude_spec = build_exclude_spec(repo.local_path)
     all_nodes = await crud.get_all_file_metrics(session, repo_id)
-    nodes = [n for n in all_nodes if not is_external(n.node_id)]
-    degrees = await crud.get_graph_metrics(session, repo_id)
+    nodes = [
+        n
+        for n in all_nodes
+        if not is_external(n.node_id) and not node_is_excluded(n.node_id, exclude_spec)
+    ]
+    degrees = await crud.get_graph_metrics(session, repo_id, exclude_spec=exclude_spec)
     metrics_by_path = {m.file_path: m for m in await crud.get_health_metrics(session, repo_id)}
     git_by_path = await crud.get_all_git_metadata(session, repo_id)
     # The stored report, not the copy the health pass took of it.
@@ -231,10 +259,112 @@ async def files_index(
     }
 
 
+def _file_exists(repo: Any, file_path: str) -> bool:
+    """True when *file_path* is a file inside *repo*'s checkout.
+
+    Resolved and then checked against the checkout root, so a ``..`` segment
+    cannot walk out of the repository. The path arrives from a URL, and the row
+    this endpoint writes is a claim that a real file needs a doc.
+
+    A repository whose ``local_path`` is not a directory (moved checkout,
+    remote-only entry) cannot answer the question, so it is not treated as a
+    missing file: the pin proceeds and the generation phase decides, which keeps
+    this from turning a storage change into a 404 on a previously working call.
+    """
+    from pathlib import Path
+
+    root = getattr(repo, "local_path", None)
+    if not root:
+        return True
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return True
+    try:
+        target = (root_path / file_path).resolve()
+        target.relative_to(root_path.resolve())
+    except (ValueError, OSError):
+        return False
+    return target.is_file()
+
+
+@router.post("/{repo_id}/files/{file_path:path}/pin-doc", response_model=PinDocResponse)
+async def pin_file_doc(
+    repo_id: str,
+    file_path: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> PinDocResponse:
+    """Pin a file's doc so every reindex regenerates it (issue #812).
+
+    Called from the Doc tab's "Generate doc" action. A file with no page
+    yet gets a lightweight template row marked pinned, so the next
+    generation phase knows to produce (and keep) its doc. Returns the
+    pinned state for the UI to render.
+    """
+    from datetime import UTC, datetime
+
+    repo = await crud.get_repository(session, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+
+    # The file has to be one this repository actually has. Without this the
+    # endpoint pins a row for any string a caller sends: an empty path, a
+    # traversal, or a typo all produce a pinned page that no reindex will ever
+    # fill, and the UI renders it as a doc the user asked for.
+    if not _file_exists(repo, file_path):
+        raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+
+    page_id = f"file_page:{file_path}"
+    page = await crud.get_page(session, page_id)
+    if page is not None and page.repository_id != repo_id:
+        # ``Page.id`` is ``"{page_type}:{target_path}"`` and therefore global, so
+        # two repositories holding the same path share one id. The doc tab
+        # already refuses to read the other repository's row
+        # (``file_detail``); pinning it was still possible, which let one
+        # repository's Doc tab mark another repository's page as pinned.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A page for {file_path} already belongs to a different "
+                "repository; refusing to pin it"
+            ),
+        )
+    if page is None:
+        # Lightweight "wanted" row: template provenance means it reads as
+        # unwritten (so the heuristics know there is nothing yet), and the
+        # pin is what makes selection always include it.
+        page = await crud.upsert_page(
+            session,
+            page_id=page_id,
+            repository_id=repo_id,
+            page_type="file_page",
+            title=file_path.rsplit("/", 1)[-1],
+            content="",
+            summary="",
+            target_path=file_path,
+            source_hash="",
+            model_name="template",
+            provider_name="template",
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+    elif page.freshness_status == "tombstone":
+        # Generation never loads a tombstoned row, so a pin on one would be
+        # recorded and never acted on. The file exists again (checked above),
+        # so the old doc is revived as stale: selection picks it up and
+        # regenerates it.
+        page.freshness_status = "stale"
+    page = await crud.set_page_pinned(session, page_id, True)
+    if page is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    await session.commit()
+    return PinDocResponse(file_path=file_path, pinned=page.pinned)
+
+
 @router.get("/{repo_id}/files/{file_path:path}")
 async def file_detail(
     repo_id: str,
     file_path: str,
+    request: Request,
     fields: str = Query(
         "full",
         description="How much of each block to return. 'full' (the default) is "
@@ -258,6 +388,9 @@ async def file_detail(
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found")
 
+    # Edges with an end in a file the repo rules exclude are left out of the
+    # degree and the neighbour lists alike, before the per-direction cap.
+    exclude_spec = build_exclude_spec(repo.local_path)
     node = await crud.get_graph_node(session, repo_id, file_path)
     git_meta = await crud.get_git_metadata(session, repo_id, file_path)
     metrics = await crud.get_health_metrics(session, repo_id, file_paths=[file_path])
@@ -269,7 +402,11 @@ async def file_detail(
     # "Dependents (N)" above the dependents list.
     degrees = (
         await crud.get_node_degree_counts(
-            session, repo_id, file_path, edge_types=sorted(FILE_DEPENDENCY_EDGE_TYPES)
+            session,
+            repo_id,
+            file_path,
+            edge_types=sorted(FILE_DEPENDENCY_EDGE_TYPES),
+            exclude_spec=exclude_spec,
         )
         if node is not None
         else None
@@ -296,6 +433,7 @@ async def file_detail(
             "freshness_status": page_row.freshness_status,
             "confidence": page_row.confidence,
             "human_notes": page_row.human_notes,
+            "pinned": page_row.pinned,
             "updated_at": page_row.updated_at.isoformat() if page_row.updated_at else None,
         }
         if page_row
@@ -338,7 +476,15 @@ async def file_detail(
         git = _hotspot_from_row(git_meta).model_dump(mode="json")
         git["significant_commits"] = _json_or(git_meta.significant_commits_json, [])
         git["top_authors"] = _json_or(git_meta.top_authors_json, [])
-        git["co_change_partners"] = _json_or(git_meta.co_change_partners_json, [])
+        # Partners in files the repo rules exclude are stale rows, like the
+        # excluded nodes the index drops: the partner was recorded before the
+        # file was excluded. Filtered with the same spec the dependents list
+        # above uses, so the two halves of the git block agree.
+        git["co_change_partners"] = [
+            partner
+            for partner in _json_or(git_meta.co_change_partners_json, [])
+            if not node_is_excluded(_partner_path(partner), exclude_spec)
+        ]
         # symbol_id -> counted fixes that landed in it. Joined here rather than
         # onto HotspotResponse so the hotspots list does not carry a per-symbol
         # map on every row; only this page has symbols to spend it on.
@@ -365,6 +511,11 @@ async def file_detail(
     if coverage_rows:
         coverage = crud.coverage_row_dict(coverage_rows[0], include_covered_lines=not slim)
         coverage.setdefault("covered_lines", [])
+        # The file page shows the source on disk; covered line numbers from
+        # another version of it would tint the wrong lines.
+        coverage["freshness"] = await file_on_disk_freshness(
+            repo.local_path, coverage["ingested_commit_sha"], file_path
+        )
 
     # --- Graph context ------------------------------------------------------
     graph: dict | None = None
@@ -391,6 +542,7 @@ async def file_detail(
             direction="both",
             edge_types=sorted(FILE_DEPENDENCY_EDGE_TYPES),
             limit=40,
+            exclude_spec=exclude_spec,
         )
         neighbor_ids = {
             e.source_node_id if e.source_node_id != file_path else e.target_node_id for e in edges
@@ -492,16 +644,17 @@ async def file_detail(
             "confidence": f.confidence,
             "reason": f.reason,
             "lines": f.lines,
-            "safe_to_delete": effective_safe_to_delete(
-                f.confidence, f.file_path, f.safe_to_delete, f.kind
-            ),
+            "safe_to_delete": is_safe(f),
         }
-        for f in dead_rows
+        for f in serve_findings(dead_rows, **cross_repo_cut_inputs(request, repo_id))
     ]
 
+    document_symbols = await load_document_symbols(session, repo_id, repo.local_path, file_path)
     return {
         "file_path": file_path,
         "wiki_page": wiki_page,
+        "document_symbols": document_symbols[:DOCUMENT_SYMBOL_LIMIT],
+        "document_symbol_count": len(document_symbols),
         "health": health,
         "git": git,
         "coverage": coverage,

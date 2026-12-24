@@ -3,7 +3,9 @@
 ``modelBuilder.ApplyConfigurationsFromAssembly(...)`` makes EF Core
 instantiate every ``IEntityTypeConfiguration<T>`` in the assembly;
 ``AddFastEndpoints()`` does the same for every ``Endpoint<,>`` and
-``Validator<T>``, ``AddMediator()`` for every handler. No source names the
+``Validator<T>``, ``AddMediator()`` for every handler, MassTransit's
+``AddConsumers(...)`` for every consumer and an NServiceBus endpoint for every
+message handler. No source names the
 discovered class, so the import graph sees nothing and dead code called every
 one of them unused.
 
@@ -105,8 +107,12 @@ _DISCOVERIES: tuple[_Discovery, ...] = (
                 "IRequestExceptionAction",
             }
         ),
-        ("AddMediatR", "RegisterServicesFromAssembly", "RegisterServicesFromAssemblies",
-         "RegisterServicesFromAssemblyContaining"),
+        (
+            "AddMediatR",
+            "RegisterServicesFromAssembly",
+            "RegisterServicesFromAssemblies",
+            "RegisterServicesFromAssemblyContaining",
+        ),
     ),
     # Mediator (source generated).
     _Discovery(
@@ -128,18 +134,113 @@ _DISCOVERIES: tuple[_Discovery, ...] = (
     # FluentValidation assembly registration.
     _Discovery(
         frozenset({"AbstractValidator"}),
-        ("AddValidatorsFromAssembly", "AddValidatorsFromAssemblies",
-         "AddValidatorsFromAssemblyContaining", "AddFluentValidation"),
+        (
+            "AddValidatorsFromAssembly",
+            "AddValidatorsFromAssemblies",
+            "AddValidatorsFromAssemblyContaining",
+            "AddFluentValidation",
+        ),
     ),
     # MinimalApi.Endpoint.
     _Discovery(frozenset({"IEndpoint"}), ("AddEndpoints",)),
     # AutoMapper profiles.
-    _Discovery(frozenset({"Profile"}), ("AddAutoMapper",)),
+    _Discovery(frozenset({"Profile"}), ("AddAutoMapper", "AddMaps")),
+    # FluentMigrator: ``ConfigureRunner(rb => rb.ScanIn(assembly).For.Migrations())``.
+    _Discovery(
+        frozenset(
+            {
+                "IMigration",
+                "MigrationBase",
+                "Migration",
+                "ForwardOnlyMigration",
+                "AutoReversingMigration",
+            }
+        ),
+        ("ScanIn",),
+    ),
+    # MassTransit consumers and their definitions. A ``...FromNamespaceContaining``
+    # call scans one namespace; it is read as the whole project (ceiling: a
+    # consumer outside that namespace is wired too, which can only hide a finding).
+    _Discovery(
+        frozenset({"IConsumer", "IJobConsumer", "ConsumerDefinition"}),
+        ("AddConsumers", "AddConsumersFromNamespaceContaining"),
+    ),
+    # MassTransit routing-slip activities.
+    _Discovery(
+        frozenset(
+            {"IActivity", "IExecuteActivity", "ActivityDefinition", "ExecuteActivityDefinition"}
+        ),
+        ("AddActivities", "AddActivitiesFromNamespaceContaining"),
+    ),
+    # MassTransit sagas and state machines.
+    _Discovery(
+        frozenset({"MassTransitStateMachine", "SagaDefinition", "ISaga"}),
+        (
+            "AddSagaStateMachines",
+            "AddSagaStateMachinesFromNamespaceContaining",
+            "AddSagas",
+            "AddSagasFromNamespaceContaining",
+        ),
+    ),
+    # NServiceBus: an endpoint scans every assembly it loads for these, so
+    # building the endpoint (or hosting it) is the registration.
+    _Discovery(
+        frozenset(
+            {
+                "IHandleMessages",
+                "IAmStartedByMessages",
+                "IHandleTimeouts",
+                "Saga",
+                "IHandleSagaNotFound",
+                "INeedInitialization",
+                "Feature",
+            }
+        ),
+        ("EndpointConfiguration", "UseNServiceBus"),
+    ),
+    # ABP: every module (``[DependsOn(...)] class XModule : AbpModule``) has its
+    # assembly's classes registered by convention, by these markers and bases
+    # (a custom repository by its ``IRepository``).
+    _Discovery(
+        frozenset(
+            {
+                "ITransientDependency",
+                "IScopedDependency",
+                "ISingletonDependency",
+                "IRepository",
+                "ApplicationService",
+                "CrudAppService",
+                "ReadOnlyAppService",
+                "DomainService",
+                "EfCoreRepository",
+                "MongoDbRepository",
+                "AbpController",
+                "SettingDefinitionProvider",
+                "PermissionDefinitionProvider",
+                "FeatureDefinitionProvider",
+                "IDistributedEventHandler",
+                "ILocalEventHandler",
+                "IDataSeedContributor",
+                "AsyncBackgroundJob",
+                "BackgroundJob",
+                "AsyncPeriodicBackgroundWorkerBase",
+                "PeriodicBackgroundWorkerBase",
+                "DefaultBrandingProvider",
+            }
+        ),
+        ("DependsOn", "DependsOnAttribute"),
+    ),
 )
 
+#: A registration call. ``void AddMaps(`` and ``IServiceCollection AddMaps(``
+#: declare a method: only a keyword stands before a call.
 _CALL_RE = re.compile(
     r"\b(" + "|".join(sorted({c for d in _DISCOVERIES for c in d.calls})) + r")\s*[<(]"
 )
+#: What a declaration puts before the name: a type (``void``, ``List<T>``,
+#: ``Foo[]``, ``Foo?``). A keyword that leads an expression does not count.
+_DECLARING_TAIL = re.compile(r"[\w>\]?]\s*$")
+_EXPRESSION_KEYWORD = re.compile(r"(?:\b(?:new|return|await)|=>)\s*$")
 
 #: A comment or a string literal, blanked so a call written in one is not read
 #: as the registration. Read from the text rather than the parsed call sites,
@@ -148,18 +249,50 @@ _CALL_RE = re.compile(
 _COMMENT_OR_STRING = re.compile(
     # A C# 11 raw string (three or more quotes) first, so its quotes are not
     # read as an empty string followed by code.
-    r'("{3,}).*?\1'
-    r"""|//[^\n]*|/\*.*?\*/|@"(?:[^"]|"")*"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""",
+    r'(?<!")("{3,})(?!").*?\1'
+    r"""|//[^\n]*|/\*(?:.*?\*/|.*)|@"(?:[^"]|"")*"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""",
     re.DOTALL,
 )
 
 
-def _calls_made(parsed: Any) -> set[str]:
-    """Registration calls written in *parsed*'s code, comments and strings excluded."""
-    text = read_text(parsed, encoding="utf-8-sig")
-    if not text:
+def code_text(text: str) -> str:
+    """C# *text* with each comment and string literal blanked, line numbers kept."""
+    return _COMMENT_OR_STRING.sub(lambda m: " " + "\n" * m.group().count("\n"), text)
+
+
+#: A call whose name other libraries use too, and the word its file must also
+#: hold: an ABP module is ``[DependsOn(...)] class XModule : AbpModule``.
+_CALL_NEEDS = {"DependsOn": "AbpModule", "DependsOnAttribute": "AbpModule"}
+
+
+def _calls_made(text: str | None) -> set[str]:
+    """Registration calls written in *text*'s code, comments and strings excluded."""
+    if not text or not _CALL_RE.search(text):
         return set()
-    return set(_CALL_RE.findall(_COMMENT_OR_STRING.sub(" ", text)))
+    code = code_text(text)
+    calls = {match.group(1) for match in _CALL_RE.finditer(code) if _is_call(code, match.start())}
+    return {
+        call
+        for call in calls
+        if call not in _CALL_NEEDS or re.search(rf"\b{_CALL_NEEDS[call]}\b", code)
+    }
+
+
+def _is_call(code: str, start: int) -> bool:
+    """Whether the name at *start* is called, not declared (``void AddMaps(``)."""
+    before = code[max(0, start - 64) : start]
+    return not _DECLARING_TAIL.search(before) or _EXPRESSION_KEYWORD.search(before) is not None
+
+
+def registered_bases(text: str) -> frozenset[str]:
+    """The base types whose subclasses the registration calls in *text* load.
+
+    For a caller that walks heritage further than the direct base wired here:
+    dead code, where a validator may derive the repository's own base class and
+    a host loads plugin assemblies its project does not reference.
+    """
+    calls = _calls_made(text)
+    return frozenset(b for d in _DISCOVERIES if calls.intersection(d.calls) for b in d.bases)
 
 
 class _Projects:
@@ -209,7 +342,7 @@ def _registrars(
     """Discovered base -> ``(file, project)`` of every file registering its framework."""
     by_call: dict[str, list[tuple[str, Any]]] = {}
     for path, parsed in sorted(cs_files, key=lambda item: item[0]):
-        for call in _calls_made(parsed):
+        for call in _calls_made(read_text(parsed, encoding="utf-8-sig")):
             by_call.setdefault(call, []).append((path, projects.of(path)))
     out: dict[str, list[tuple[str, Any]]] = {}
     for discovery in _DISCOVERIES:

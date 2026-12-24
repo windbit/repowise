@@ -75,6 +75,66 @@ mixin Cache {
         assert ("count", "Repo") in parents
         assert ("evict", "Cache") in parents
 
+    def test_constructors_are_methods_of_their_class(self, parser: ASTParser) -> None:
+        """Issue #5988: unnamed, named, factory and const constructors."""
+        src = b"""\
+class A {
+  A();
+  A.named() {
+    setUp();
+  }
+  factory A.f() => A();
+  const A.c();
+  void m() {}
+}
+"""
+        result = parser.parse_file(_file(), src)
+        found = sorted(
+            (s.name, s.kind, s.parent_name, s.start_line, s.end_line)
+            for s in result.symbols
+            if s.parent_name == "A"
+        )
+        assert found == [
+            ("A", "method", "A", 2, 2),
+            ("A.c", "method", "A", 7, 7),
+            ("A.f", "method", "A", 6, 6),
+            ("A.named", "method", "A", 3, 5),
+            ("m", "method", "A", 8, 8),
+        ]
+        # The body of a named constructor is its range, so its calls are its own.
+        call = next(c for c in result.calls if c.target_name == "setUp")
+        assert call.caller_symbol_id is not None
+        assert call.caller_symbol_id.endswith("::A.named")
+
+    def test_underscore_constructors_are_private(self, parser: ASTParser) -> None:
+        """A named constructor is private when the part after the dot is."""
+        src = b"""\
+class Singleton {
+  Singleton._();
+  Singleton._internal();
+  factory Singleton.instance() => Singleton._internal();
+  Singleton.open();
+}
+class _Hidden {
+  _Hidden.named();
+}
+"""
+        result = parser.parse_file(_file(), src)
+        visibility = {s.name: s.visibility for s in result.symbols if s.kind == "method"}
+        assert visibility == {
+            "Singleton._": "private",
+            "Singleton._internal": "private",
+            "Singleton.instance": "public",
+            "Singleton.open": "public",
+            "_Hidden.named": "private",
+        }
+
+    def test_one_line_class_keeps_its_constructor(self, parser: ASTParser) -> None:
+        """``class A { A(); }`` gives the class and its constructor one line and name."""
+        result = parser.parse_file(_file(), b"class A { A(); }\n")
+        found = sorted((s.name, s.kind, s.parent_name, s.start_line) for s in result.symbols)
+        assert found == [("A", "class", None, 1), ("A", "method", "A", 1)]
+
     def test_symbol_range_covers_sibling_body(self, parser: ASTParser) -> None:
         # The grammar splits a function into signature + SIBLING body; the
         # symbol range must include the body or call attribution breaks.
@@ -213,3 +273,55 @@ class Foo with M1 {}
         result = parser.parse_file(_file(), src)
         rels = {(r.child_name, r.kind, r.parent_name) for r in result.heritage}
         assert ("Foo", "mixin", "M1") in rels
+
+
+class TestDartFieldPathCalls:
+    """``r.item.save()``: a Dart call on a dotted receiver keeps the path as its receiver."""
+
+    @staticmethod
+    def _calls(parser: ASTParser, body: str) -> list[tuple[str, str | None]]:
+        src = f"void run(Repo r, List<Repo> repos) {{\n{body}\n}}\n".encode()
+        return [(c.target_name, c.receiver_name) for c in parser.parse_file(_file(), src).calls]
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ("r.item.save();", ("save", "r.item")),
+            ("this.repo.item.save();", ("save", "this.repo.item")),
+            ("r.a.b.c.save();", ("save", "r.a.b.c")),  # the chain bound, three fields
+            ("p.Repo.named();", ("named", "p.Repo")),
+            ("r.close();", ("close", "r")),  # a plain member call is unchanged
+        ],
+    )
+    def test_dotted_receiver_yields_one_call_site(
+        self, parser: ASTParser, body: str, expected: tuple[str, str]
+    ) -> None:
+        assert self._calls(parser, body) == [expected]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "r.item?.save();",  # a null-aware hop
+            "r?.item.save();",
+            "repos[0].item.save();",  # an index
+            "r.a.b.c.d.save();",  # past the chain bound
+        ],
+    )
+    def test_receiver_that_is_not_a_plain_field_path_is_dropped(
+        self, parser: ASTParser, body: str
+    ) -> None:
+        assert self._calls(parser, body) == []
+
+    def test_call_inside_the_run_is_left_to_the_return_type_lane(self, parser: ASTParser) -> None:
+        assert ("save", "r.item") not in self._calls(parser, "r.item(1).save();")
+
+    def test_getter_signature_carries_the_declared_type(self, parser: ASTParser) -> None:
+        src = (
+            b"class Repo {\n  Item get current => Item();\n"
+            b"  Item? get maybe => null;\n  int get n => 1;\n}\n"
+        )
+        signatures = {s.name: s.signature for s in parser.parse_file(_file(), src).symbols}
+
+        assert signatures["current"] == "current -> Item"
+        assert signatures["maybe"] == "maybe -> Item?"
+        assert signatures["n"] == "n -> int"

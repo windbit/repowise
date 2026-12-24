@@ -7,9 +7,9 @@ changing behaviour, and infers that helper's signature (IN parameters,
 OUT return). This detector turns the best such span into one structured
 ``RefactoringSuggestion`` per flagged function.
 
-``impact_delta`` is the share of the finding the extraction itself removes,
-not the whole finding: the share of what the finding measures that moves into
-the helper, applied to the finding's ``health_impact``. That is
+``impact_delta`` prices the share of the finding the extraction itself
+removes, not the whole finding: the file rescored with that share of the
+finding's deduction taken out (``health.gain``). The share is
 ``ccn_removed / ccn`` for ``complex_method`` and ``brain_method``, and the
 smaller of ``slice_nloc / nloc`` and that for ``large_method``
 (:func:`recovered_share`). Both line counts follow the walker's NLOC rule, so
@@ -81,8 +81,9 @@ Plan shape (open dict, no migration):
   carries its own. A staged split that cannot be anchored falls back to the
   function's best single span; when that cannot be either, the function is
   refused (``span_unanchored``).
-- ``evidence`` = ``{"slice_nloc": int, "ccn_removed": int}`` -- the size and
-  complexity (code lines, decision points) the residual method sheds.
+- ``evidence`` = ``{"slice_nloc": int, "ccn_removed": int, "recovered_share":
+  float}`` -- the size and complexity (code lines, decision points) the
+  residual method sheds, and the share of the finding that removes.
 - ``plan.stages`` -- only on a staged plan (``dataflow.stages``): a function
   no single helper brings under the bar (CCN over twice a stage's cap, Python
   and TS / JS) is split into helpers called in order. Each stage carries the
@@ -104,7 +105,9 @@ Plan shape (open dict, no migration):
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
+import re
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -115,16 +118,22 @@ from ..complexity.cyclomatic import _is_boolean_operator, is_markup
 from ..complexity.languages import get_language_map
 from ..complexity.nloc import is_string_stmt
 from ..dataflow import Extraction, find_extractions, get_defuse_dialect
+from ..dataflow.dialects.cpp import sizeof_arrays
+from ..dataflow.dialects.csharp import CSHARP_TAGS, TiedLocals, awaits_context_free, tied_locals
+from ..dataflow.dialects.rust import mut_borrow_roots
 from ..dataflow.stages import STAGE_MAX_CCN, StagePlan, find_stages
+from ..duplication.detector import clone_ranges
 from ..effort import effort_bucket
+from ..gain import removal_gain
+from ..models import Severity
 from ..perf.dialects import PERF_DIALECTS
 from ..scoring import severity_deduction
-from . import render
+from . import extract_paragraph, render
 from .anchors import Scope, anchor_plan, file_source, function_scope
 from .declarative import declarative_flat
 from .helper_naming import ScopeNames, placeholder_names
-from .models import RefactoringContext, RefactoringSuggestion
-from .narrowing import narrowed, narrowings
+from .models import RECOVERED_SHARE, RefactoringContext, RefactoringSuggestion
+from .narrowing import narrowed, narrowings, property_narrowings, span_guards
 from .registry import RefactoringDetector, register
 
 if TYPE_CHECKING:
@@ -132,6 +141,7 @@ if TYPE_CHECKING:
     from ..dataflow import Definition, FunctionAnalysis
     from ..dataflow.dialects.base import BaseDefUseDialect, Receiver
     from ..models import Severity
+    from .extract_paragraph import CobolProcedure
 
 # The function-level structural biomarkers this detector answers. A function is
 # only offered an extraction when one of these flagged it, so the suggestion
@@ -171,6 +181,19 @@ _NARROWING_LANGUAGES = frozenset({"typescript", "tsx"})
 _STAGE_ONLY_KEYS = ("ccn", "nloc", "context_params")
 
 
+def _marker_severities(findings: list[Any]) -> dict[str, Any]:
+    severities: dict[str, Any] = {}
+    for f in findings:
+        marker = getattr(f, "biomarker_type", "")
+        sev = getattr(f, "severity", None)
+        if not marker:
+            continue
+        curr = severities.get(marker)
+        if curr is None or (sev is not None and severity_deduction(sev) > severity_deduction(curr)):
+            severities[marker] = sev
+    return severities
+
+
 @register
 class ExtractMethodDetector(RefactoringDetector):
     name = "extract_method"
@@ -179,6 +202,10 @@ class ExtractMethodDetector(RefactoringDetector):
         analyses: list[FunctionAnalysis] = list(getattr(ctx, "function_analyses", []) or [])
         if not analyses:
             return []
+        if ctx.language == "cobol":
+            out = [s for a in analyses for s in self._paragraph(ctx, a)]
+            out.sort(key=lambda s: (-s.impact_delta, s.target_symbol, s.line_start or 0))
+            return out
         lmap = get_language_map(ctx.language)
         if lmap is None:
             return []
@@ -228,16 +255,19 @@ class ExtractMethodDetector(RefactoringDetector):
     ) -> None:
         """Add *analysis*'s plan to *out*: the staged split when one is anchored,
         else the best single span; why none was offered goes on *matched*."""
-        markers = {getattr(f, "biomarker_type", "") for f in matched}
+        marker_severities = _marker_severities(matched)
         fn_node = analysis.fn_node
         receiver = dialect.receiver(fn_node, lmap) if dialect and fn_node else None
         # The slicer's per-block walk, read again by a staged plan.
         prefixes: dict[int, Any] = {}
         refused: set[str] = set()
         candidates = find_extractions(analysis, lmap, receiver, prefixes, refused)
+        candidates = _writable_spans(analysis, candidates, ctx.language, refused)
         _mark_stage_refused(matched, frozenset(refused))
-        best = _choose(analysis, candidates, markers)
-        staged = _staged(analysis, best, lmap, receiver, ctx.language, matched, prefixes)
+        best = _choose(analysis, candidates, marker_severities)
+        staged = _staged(
+            analysis, best, lmap, receiver, ctx.language, matched, prefixes, marker_severities
+        )
         scope = _scope(fn_node, files) if staged is not None or best is not None else None
         if staged is not None:
             split = self._staged_suggestion(ctx, analysis, staged, matched, names, receiver)
@@ -267,6 +297,36 @@ class ExtractMethodDetector(RefactoringDetector):
         fields = {"suggested_name": name, **async_fields, **symbol}
         _serve_anchored(out, self._single_suggestion(ctx, analysis, best, matched, fields), matched, scope)
 
+    def _paragraph(
+        self, ctx: RefactoringContext, proc: CobolProcedure
+    ) -> list[RefactoringSuggestion]:
+        """A COBOL procedure's Extract Paragraph plan (``extract_paragraph``):
+        its spans through the same offer gates, with no signature to infer."""
+        matched = self._findings_for(proc, ctx.findings)
+        if not matched:
+            return []
+        reason = extract_paragraph.refusal(proc)
+        refused: set[str] = set()
+        best = None
+        if reason is None:
+            copied = clone_ranges(ctx.file_path, ctx.clones, cross_file_only=True)
+            spans = extract_paragraph.paragraph_spans(proc, refused, copied)
+            best = _choose(proc, spans, _marker_severities(matched))
+        place = extract_paragraph.placement(proc)
+        if best is None or place is None:
+            why = reason or (min(refused) if refused else None)
+            if why:
+                _mark_refused(matched, why)
+            return []
+        name = extract_paragraph.claim_name(proc, placeholder_names(ctx.language))
+        fields = _paragraph_fields(proc, best, place, name)
+        suggestion = self._single_suggestion(ctx, proc, best, matched, fields)
+        # The copybooks a program includes are not read: the proof is the text's.
+        suggestion.confidence = "medium"
+        out: list[RefactoringSuggestion] = []
+        _serve_anchored(out, suggestion, matched, extract_paragraph.paragraph_scope(proc))
+        return out
+
     def _single_suggestion(
         self,
         ctx: RefactoringContext,
@@ -276,7 +336,7 @@ class ExtractMethodDetector(RefactoringDetector):
         fields: dict[str, Any],
     ) -> RefactoringSuggestion:
         """The plan lifting *best*, its rendered *fields* after the span."""
-        impact, share, source = self._impact_for(analysis, best, matched)
+        impact, share, source = self._impact_for(ctx, analysis, best, matched)
         return RefactoringSuggestion(
             refactoring_type=self.name,
             file_path=ctx.file_path,
@@ -292,8 +352,9 @@ class ExtractMethodDetector(RefactoringDetector):
             evidence={
                 "slice_nloc": best.slice_nloc,
                 "ccn_removed": best.ccn_removed,
+                RECOVERED_SHARE: round(share, 3),
             },
-            impact_delta=round(float(impact), 3),
+            impact_delta=impact,
             effort_bucket=effort_bucket(best.slice_nloc),
             blast_radius={"scope": "local"},
             confidence=self._confidence(best, share),
@@ -318,7 +379,7 @@ class ExtractMethodDetector(RefactoringDetector):
             slice_nloc=staged.slice_nloc,
             ccn_removed=staged.ccn_removed,
         )
-        impact, _share, source = self._impact_for(analysis, total, matched)
+        impact, share, source = self._impact_for(ctx, analysis, total, matched)
         return RefactoringSuggestion(
             refactoring_type=self.name,
             file_path=ctx.file_path,
@@ -326,8 +387,12 @@ class ExtractMethodDetector(RefactoringDetector):
             line_start=analysis.start_line,
             line_end=analysis.end_line,
             plan=_staged_fields(analysis, staged, ctx.language, names, receiver),
-            evidence={"slice_nloc": total.slice_nloc, "ccn_removed": total.ccn_removed},
-            impact_delta=round(float(impact), 3),
+            evidence={
+                "slice_nloc": total.slice_nloc,
+                "ccn_removed": total.ccn_removed,
+                RECOVERED_SHARE: round(share, 3),
+            },
+            impact_delta=impact,
             effort_bucket=effort_bucket(total.slice_nloc),
             blast_radius={"scope": "local"},
             # Several edits to one function: a reviewer reads the plan first.
@@ -354,18 +419,20 @@ class ExtractMethodDetector(RefactoringDetector):
 
     @staticmethod
     def _impact_for(
-        analysis: FunctionAnalysis, extraction: Extraction, findings: list[Any]
+        ctx: RefactoringContext,
+        analysis: FunctionAnalysis,
+        extraction: Extraction,
+        findings: list[Any],
     ) -> tuple[float, float, str]:
-        """Impact *extraction* recovers, its share of the finding, and the source
+        """Gain *extraction* recovers, its share of the finding, and the source
         biomarker. One finding is credited, the one recovering the most: the
         composer counts a finding once across steps."""
-        best: tuple[float, float, float, str] = (-1.0, 0.0, -1.0, "")
+        best: tuple[float, float, str] = (-1.0, 0.0, "")
         for f in findings:
             biomarker = getattr(f, "biomarker_type", "")
-            full = float(getattr(f, "health_impact", 0.0) or 0.0)
             share = recovered_share(biomarker, analysis, extraction)
-            best = max(best, (full * share, share, full, biomarker))
-        return best[0], best[1], best[3]
+            best = max(best, (removal_gain(ctx.findings, [(f, share)]), share, biomarker))
+        return best
 
     @staticmethod
     def _confidence(extraction: Extraction, share: float) -> str:
@@ -413,6 +480,48 @@ def _scope(fn_node: Any, files: dict[str, Any]) -> Scope | None:
     return function_scope(fn_node, files.get("source"))
 
 
+def _paragraph_fields(
+    proc: CobolProcedure,
+    best: Extraction,
+    place: extract_paragraph.Placement,
+    name: str | None,
+) -> dict[str, Any]:
+    """An Extract Paragraph plan's fields: a header, ``PERFORM`` for a call,
+    where the paragraph goes, and no signature to infer."""
+    texts = render.render(
+        render.HelperShape(language="cobol", name=name, kind="paragraph", is_async=False)
+    )
+    call = texts.call if texts else None
+    if call and extract_paragraph.ends_sentence(proc, best):
+        call += "."
+    return {
+        "suggested_name": name,
+        "needs_async": False,
+        "new_symbol": {
+            "kind": "paragraph",
+            "async": False,
+            "receiver": None,
+            "uses_receiver": None,
+            "assigns": None,
+            "params": [],
+            "returns": [],
+            "signature_text": texts.signature if texts else None,
+            "return_text": None,
+            "place_after": {"name": place.after, "line": place.line},
+            "notes": [
+                f"Put the new paragraph after {place.after} (line {place.line}), where "
+                "control never falls into it, and end its last sentence with a period."
+            ],
+        },
+        "call_site": {
+            "replace_span": {"start": best.start_line, "end": best.end_line},
+            "new_text": call,
+        }
+        if call
+        else None,
+    }
+
+
 def _serve_anchored(
     out: list[RefactoringSuggestion],
     suggestion: RefactoringSuggestion,
@@ -455,6 +564,7 @@ def _staged(
     language: str | None,
     findings: list[Any],
     prefixes: dict[int, Any] | None = None,
+    markers: Mapping[str, Any] | Iterable[str] | None = None,
 ) -> StagePlan | None:
     """The staged split, when the function is too complex for one helper and
     the split lifts at least twice what the best single span does (several
@@ -462,13 +572,19 @@ def _staged(
     clear the floor a single span does. Why a stage was not offered is kept
     on *findings* (:data:`STAGE_REFUSED_DETAIL`), so refusals are counted
     from the index."""
-    markers = {getattr(f, "biomarker_type", "") for f in findings}
+    if markers is None:
+        markers = _marker_severities(findings)
     # Only languages with a staged renderer, each with the outputs one call binds.
     max_returns = render.staged_outputs(language)
     if max_returns is None or analysis.ccn < _STAGE_MIN_CCN:
         return None
     plan = find_stages(analysis, lmap, receiver, max_returns=max_returns, prefixes=prefixes)
-    _mark_stage_refused(findings, plan.refused)
+    refused = set(plan.refused)
+    # One stage no helper can be written for refuses the split: the others compose with it.
+    kept = _writable_spans(analysis, plan.stages, language, refused)
+    if len(kept) < len(plan.stages):
+        plan = replace(plan, stages=())
+    _mark_stage_refused(findings, frozenset(refused))
     if not plan.stages or (best is not None and plan.ccn_removed < 2 * best.ccn_removed):
         return None
     if not all(_worth_extracting(analysis, x, markers) for x in plan.stages):
@@ -635,7 +751,9 @@ def _symbol_fields(extraction: Extraction, receiver: Receiver | None) -> dict[st
     hazard = _receiver_hazard(receiver, uses, assigns)
     kind: str | None = None
     if receiver is not None and hazard != "receiver_unbound":
-        kind = "method" if receiver.implicit or uses else "function"
+        # An implicit receiver with no name (an Apex static method) has no
+        # instance: its bare names are static fields, and its helper is static.
+        kind = "method" if receiver.names and (receiver.implicit or uses) else "function"
     name = min(receiver.names) if kind == "method" and receiver is not None else None
     fields: dict[str, Any] = {
         "new_symbol": {
@@ -700,11 +818,8 @@ def _render_fields(
             out_rebound=rebound,
             typed_host=fn_node is not None
             and fn_node.child_by_field_name("return_type") is not None,
-            throws_clause=(
-                next((child.text.decode() for child in fn_node.named_children if child.type == "throws"), None)
-                if language == "java" and fn_node is not None
-                else None
-            ),
+            throws_clause=_throws_clause(fn_node, language),
+            type_parameters=_type_parameters(fn_node, language, extraction, params + returns),
         )
     )
     rendered = {
@@ -714,8 +829,14 @@ def _render_fields(
         "signature_text": texts.signature if texts else None,
         "return_text": texts.returns if texts else None,
     }
-    if texts and texts.notes:
-        rendered["notes"] = list(texts.notes)
+    notes = [*(texts.notes if texts else ()), *_undeclared_outputs_note(analysis, extraction)]
+    if extraction.needs_async and language in CSHARP_TAGS:
+        context_free = awaits_context_free(fn_node, extraction.start_line, extraction.end_line)
+        notes.append(
+            render.csharp_async_note(returns_value=bool(returns), context_free=context_free)
+        )
+    if notes:
+        rendered["notes"] = notes
     span = {"start": extraction.start_line, "end": extraction.end_line}
     call = texts.call if texts else None
     return {
@@ -723,6 +844,74 @@ def _render_fields(
         "new_symbol": rendered,
         "call_site": {"replace_span": span, "new_text": call} if call else None,
     }
+
+
+def _throws_clause(fn_node: Any, language: str | None) -> str | None:
+    """A Java method's ``throws`` clause, for the helper to repeat."""
+    if language != "java" or fn_node is None:
+        return None
+    return next((c.text.decode() for c in fn_node.named_children if c.type == "throws"), None)
+
+
+def _type_parameters(
+    fn_node: Any, language: str | None, extraction: Extraction, slots: tuple[render.Slot, ...]
+) -> str | None:
+    """A Java generic method's type parameters (``<T extends Method>``), for
+    the helper to repeat when its lines, slot types or ``throws`` name one. The whole
+    list is carried: a bound may name another parameter, and one the helper
+    does not use is inferred at the call."""
+    if language != "java" or fn_node is None:
+        return None
+    decl = next((c for c in fn_node.named_children if c.type == "type_parameters"), None)
+    names = _type_parameter_names(decl) if decl is not None else []
+    if not names:
+        return None
+    rows = (fn_node.text or b"").decode(errors="replace").split("\n")
+    top = fn_node.start_point[0] + 1
+    text = "\n".join(rows[extraction.start_line - top : extraction.end_line - top + 1])
+    # The helper repeats the host's ``throws`` clause, which may name one (``throws E``).
+    text += " ".join(["", *(s.type or "" for s in slots), _throws_clause(fn_node, language) or ""])
+    # A Java identifier may hold ``$``, which ``\b`` does not count as a word character.
+    used = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, names)) + r")(?![\w$])")
+    return decl.text.decode() if used.search(text) else None
+
+
+def _type_parameter_names(decl: Any) -> list[str]:
+    """The names a Java ``type_parameters`` node declares: each parameter's
+    first type identifier (``@A T extends M`` gives ``T``)."""
+    out = []
+    for tp in decl.named_children:
+        name = next((c for c in tp.named_children if c.type == "type_identifier"), None)
+        if tp.type == "type_parameter" and name is not None:
+            out.append(name.text.decode())
+    return out
+
+
+def _undeclared_outputs_note(analysis: FunctionAnalysis, extraction: Extraction) -> list[str]:
+    """A note for the outputs the function declares before the span (``let
+    x: T;``) and the span only assigns: the helper needs its own declaration
+    or its first assignment names nothing."""
+    if not extraction.returns:
+        return []
+    inside = range(extraction.start_line, extraction.end_line + 1)
+    # ``declares`` also marks a declarator spanning lines, where ``declared_at`` is None.
+    declared = [
+        (d.var, d.line in inside)
+        for d in analysis.def_use.definitions
+        if d.declared_at is not None or d.declares
+    ]
+    names = [
+        r
+        for r in extraction.returns
+        if r not in extraction.params and (r, False) in declared and (r, True) not in declared
+    ]
+    if not names:
+        return []
+    what = "it" if len(names) == 1 else "them"
+    return [
+        f"Declare {', '.join(names)} at the top of the helper, as the function does: "
+        f"the lines assign {what} without declaring {what}."
+    ]
 
 
 def _declared_types(
@@ -755,6 +944,143 @@ def _declared_types(
     return found
 
 
+#: Why a span was refused: a test the span runs under narrows a value it reads
+#: in a way no helper parameter keeps (a property path, a name the function
+#: does not bind), so the lifted lines stop type-checking.
+NARROWING_LOST = "narrowing_lost"
+#: Why a span was refused: it assigns a name declared outside it that it
+#: neither takes nor returns, so the helper's assignment names nothing.
+OUTER_DECLARATION = "outer_declaration"
+#: Why a span was refused: a Rust helper would take a value and, in another
+#: argument, a live mutable borrow into it, which the borrow checker rejects.
+BORROW_CONFLICT = "borrow_conflict"
+#: Why a span was refused: it uses a C# ``ref`` / ``out`` name without
+#: returning it, so a write in the helper would not reach the aliased variable.
+BY_REF_LOST = "by_ref_lost"
+#: Why a span was refused: it awaits, and its C# helper would take or return a
+#: ``Span<T>``, which no async method may.
+ASYNC_STACK_ONLY = "async_stack_only"
+#: Why a span was refused: it takes ``sizeof`` of a C / C++ local array its
+#: helper would take as a parameter, where the array is only a pointer.
+ARRAY_DECAYS = "array_decays"
+
+
+def _writable_spans(
+    analysis: FunctionAnalysis,
+    spans: list[Extraction] | tuple[Extraction, ...],
+    language: str | None,
+    refused: set[str],
+) -> list[Extraction]:
+    """*spans* without those whose helper cannot be written as planned; each
+    drop adds its reason to *refused*. Without a tree no span was cut from one."""
+    if analysis.fn_node is None:
+        return list(spans)
+    def_lines = _def_lines(analysis)
+    borrows = mut_borrow_roots(analysis.fn_node) if language == "rust" else {}
+    tied = tied_locals(analysis.fn_node) if language in CSHARP_TAGS else None
+    sized = sizeof_arrays(analysis.fn_node) if language in ("c", "cpp") else []
+    kept = []
+    for x in spans:
+        reason = _unwritable(analysis, x, language, def_lines, borrows) or _passing_refusal(
+            analysis, x, tied, sized
+        )
+        if reason is None:
+            kept.append(x)
+        else:
+            refused.add(reason)
+    return kept
+
+
+def _unwritable(
+    analysis: FunctionAnalysis,
+    x: Extraction,
+    language: str | None,
+    def_lines: dict[str, list[int]],
+    borrows: Mapping[str, frozenset[str]],
+) -> str | None:
+    """Why *x*'s helper cannot be written as planned, None when it can."""
+    if _assigns_outer_declaration(analysis, x):
+        return OUTER_DECLARATION
+    if language in _NARROWING_LANGUAGES and _loses_narrowing(analysis, x, language, def_lines):
+        return NARROWING_LOST
+    if borrows and _borrow_conflict(x, borrows):
+        return BORROW_CONFLICT
+    return None
+
+
+def _passing_refusal(
+    analysis: FunctionAnalysis,
+    x: Extraction,
+    tied: TiedLocals | None,
+    sized: list[tuple[int, str]],
+) -> str | None:
+    """Why a value cannot pass to *x*'s helper as planned: a C# local tied to
+    its caller (*tied*), or a C / C++ local array whose ``sizeof`` the span
+    takes (*sized*, from :func:`sizeof_arrays`), which the helper would see as
+    a pointer. None when every value can."""
+    if tied is not None and (reason := _tied_to_caller(analysis, x, tied)):
+        return reason
+    if any(x.start_line <= line <= x.end_line and name in x.params for line, name in sized):
+        return ARRAY_DECAYS
+    return None
+
+
+def _tied_to_caller(analysis: FunctionAnalysis, x: Extraction, tied: TiedLocals) -> str | None:
+    """Why a C# helper cannot take *x*'s names by value, None when it can. A
+    by-ref name the span declares itself stays inside the helper."""
+    if x.needs_async and tied.stack_only & {*x.params, *x.returns}:
+        return ASYNC_STACK_ONLY
+    inside = range(x.start_line, x.end_line + 1)
+    held = [d for d in analysis.def_use.definitions if d.var in tied.by_ref and d.line in inside]
+    written = {d.var for d in held} - {d.var for d in held if d.declares}
+    return BY_REF_LOST if (written | set(x.params)) & tied.by_ref - set(x.returns) else None
+
+
+def _borrow_conflict(x: Extraction, borrows: Mapping[str, frozenset[str]]) -> bool:
+    """Whether *x*'s helper would take a mutable borrower and the value it
+    borrows from (``rust.mut_borrow_roots``): the receiver counts as taken
+    when the span uses it."""
+    taken = set(x.params) | ({"self"} if x.uses_receiver else set())
+    return any(borrows.get(p, frozenset()) & taken for p in x.params)
+
+
+def _assigns_outer_declaration(analysis: FunctionAnalysis, x: Extraction) -> bool:
+    """Whether *x* assigns a name declared outside it that it neither takes nor
+    returns. A name the span declares itself is its own binding (a second
+    ``for (int i``)."""
+    inside = range(x.start_line, x.end_line + 1)
+    defs = analysis.def_use.definitions
+    declared = [(d.var, d.line in inside) for d in defs if d.declared_at is not None]
+    outside = {v for v, held in declared if not held} - {v for v, held in declared if held}
+    outside -= set(x.params) | set(x.returns)
+    return any(d.line in inside and d.declared_at is None and d.var in outside for d in defs)
+
+
+def _loses_narrowing(
+    analysis: FunctionAnalysis, x: Extraction, language: str, def_lines: dict[str, list[int]]
+) -> bool:
+    """Whether a TypeScript narrowing the lines rely on stays behind in the
+    function, or one the code after them relies on leaves with them
+    (``narrowing``)."""
+    inside = range(x.start_line, x.end_line + 1)
+    args = (analysis.fn_node, get_language_map(language), x.start_line, x.end_line)
+    uses = [u for bdu in analysis.def_use.blocks.values() for u in bdu.uses if not u.echo]
+    # Names the function never binds (a module's): the helper reads them unnarrowed.
+    free = {u.name for u in uses if u.line in inside} - set(def_lines)
+    if property_narrowings(*args, set(x.params) | free, def_lines):
+        return True
+    if free and narrowings(*args, free, def_lines):
+        return True
+    return bool(span_guards(*args) & {u.name for u in uses if u.line > x.end_line})
+
+
+def _def_lines(analysis: FunctionAnalysis) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    for d in analysis.def_use.definitions:
+        out.setdefault(d.var, []).append(d.line)
+    return out
+
+
 def _narrow(
     analysis: FunctionAnalysis, extraction: Extraction, language: str | None, types: dict[str, str]
 ) -> dict[str, int]:
@@ -764,9 +1090,7 @@ def _narrow(
     guard's line, for the plan's note."""
     if language not in _NARROWING_LANGUAGES or not extraction.params:
         return {}
-    def_lines: dict[str, list[int]] = {}
-    for d in analysis.def_use.definitions:
-        def_lines.setdefault(d.var, []).append(d.line)
+    def_lines = _def_lines(analysis)
     found = narrowings(
         analysis.fn_node,
         get_language_map(language),
@@ -869,14 +1193,26 @@ def host_is_async(fn_node: Any, lmap: LanguageNodeMap, language: str | None) -> 
     return dialect is not None and dialect.is_async_fn(fn_node)
 
 
+def _finding_severity(raw_sev: Any) -> Severity | None:
+    if isinstance(raw_sev, str):
+        with contextlib.suppress(ValueError):
+            return Severity(raw_sev)
+    return raw_sev if isinstance(raw_sev, Severity) else None
+
+
 def _worth_extracting(
-    analysis: FunctionAnalysis, extraction: Extraction, markers: set[str]
+    analysis: FunctionAnalysis,
+    extraction: Extraction,
+    markers: Mapping[str, Any] | Iterable[str],
 ) -> bool:
     """The minimum-worth floor, applied while choosing among candidates."""
     for marker in markers:
-        rule = _SEVERITY_RULE[marker]
+        rule = _SEVERITY_RULE.get(marker)
+        if rule is None:
+            continue
         helper = rule(extraction.ccn_removed + 1, extraction.slice_nloc)
-        before = rule(analysis.ccn, analysis.nloc)
+        finding_sev = markers.get(marker) if isinstance(markers, Mapping) else None
+        before = _finding_severity(finding_sev) or rule(analysis.ccn, analysis.nloc)
         # The helper inherits the finding undiminished: the smell moved.
         if helper is not None and (
             before is None or severity_deduction(helper) >= severity_deduction(before)
@@ -886,7 +1222,9 @@ def _worth_extracting(
 
 
 def _choose(
-    analysis: FunctionAnalysis, candidates: list[Extraction], markers: set[str]
+    analysis: FunctionAnalysis,
+    candidates: list[Extraction],
+    markers: Mapping[str, Any] | Iterable[str],
 ) -> Extraction | None:
     """The strongest span worth doing and offerable, best-first.
 

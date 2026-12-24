@@ -13,6 +13,8 @@ the ``index_commit`` it read, rebuilt only on request (``refresh``). The
 ``outcomes`` item is the exception: it describes history after the change, so
 a kept checklist has that one item rebuilt when HEAD moves
 (:func:`with_current_outcomes`), which costs one history read per HEAD.
+Components and owners are resolved again on read when the component catalog
+changed since the checklist was kept (:func:`with_current_components`).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import asyncio
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -29,6 +32,7 @@ import structlog
 
 from repowise.core.changes.evidence import (
     EVIDENCE_SCHEMA_VERSION,
+    KINDS,
     SUMMARY_SKIPPED_KINDS,
     ChangeEvidence,
     EvidenceInputs,
@@ -36,6 +40,7 @@ from repowise.core.changes.evidence import (
     Unavailable,
     build_change_evidence,
 )
+from repowise.core.components.catalog import catalog_digest
 from repowise.core.ownership.codeowners import (
     CodeownersMatcher,
     parse_codeowners,
@@ -71,6 +76,7 @@ def _review(
     tests: dict[str, Any] | None,
     risk: Any = None,
     health: Any = None,
+    api: Any = None,
     extensions: tuple[str, ...] = (),
     exclude_patterns: tuple[str, ...] = (),
 ) -> Any:
@@ -79,30 +85,38 @@ def _review(
         ChangeReviewEvidence,
         ChangeReviewRequest,
         ChangeReviewService,
+        ContractInputs,
     )
+    from repowise.core.changes.structure import ApiInputs
 
+    contracts = (
+        ContractInputs(api.graph, api.base_parsed, api.head_parsed)
+        if isinstance(api, ApiInputs)
+        else None
+    )
     service = ChangeReviewService(GitRevisionSource(repo_root), repo_path=repo_root)
     return service.review(
         ChangeReviewRequest(
             revspec=revspec, extensions=extensions, exclude_patterns=exclude_patterns
         ),
-        evidence=ChangeReviewEvidence(risk=risk, health=health, tests=tests),
+        evidence=ChangeReviewEvidence(risk=risk, health=health, tests=tests, contracts=contracts),
     )
 
 
-def _manifest(
-    repo_root: str,
-    revspec: str | None,
-    extensions: tuple[str, ...],
-    exclude_patterns: tuple[str, ...],
+def _pair(repo_root: str, revspec: str | None) -> Any:
+    """The change's two sides and the paths that differ, without hunks."""
+    from repowise.core.analysis.change_health.sources import GitRevisionSource
+
+    return GitRevisionSource(repo_root, hunks=False).resolve(revspec)
+
+
+def _statuses(
+    pair: Any, extensions: tuple[str, ...], exclude_patterns: tuple[str, ...]
 ) -> dict[str, str]:
     """``{path: status}`` the review will count, read before it runs."""
-    from repowise.core.analysis.change_health.sources import GitRevisionSource, filter_changes
+    from repowise.core.analysis.change_health.sources import filter_changes
 
-    pair = GitRevisionSource(repo_root, hunks=False).resolve(revspec)
-    changes = filter_changes(
-        pair.changes, extensions=extensions, exclude_patterns=exclude_patterns
-    )
+    changes = filter_changes(pair.changes, extensions=extensions, exclude_patterns=exclude_patterns)
     return {c.path: c.status for c in changes}
 
 
@@ -132,8 +146,10 @@ async def evidence_for_revspec(
 
     root = str(repo_root)
     ext, excl = tuple(extensions), tuple(exclude_patterns)
+    pair = None
     try:
-        statuses = await asyncio.to_thread(_manifest, root, revspec, ext, excl)
+        pair = await asyncio.to_thread(_pair, root, revspec)
+        statuses = _statuses(pair, ext, excl)
     except (ValueError, OSError) as exc:
         statuses, missing = {}, str(exc)
     else:
@@ -146,6 +162,9 @@ async def evidence_for_revspec(
             )
         except Exception as exc:
             logger.debug("evidence_tests_failed", error=str(exc))
+    api = None
+    if pair is not None and session is not None:
+        api = await _guard(_api_inputs(session, repo_id, root, pair, statuses))
     bundle = await asyncio.to_thread(
         _review,
         root,
@@ -153,8 +172,14 @@ async def evidence_for_revspec(
         tests=tests,
         risk=risk,
         health=health,
+        api=api,
         extensions=ext,
         exclude_patterns=excl,
+    )
+    structure = (
+        await _guard(_structure(session, repo_id, root, pair, bundle.manifest, api))
+        if pair is not None
+        else Unavailable(missing or "the change could not be read")
     )
     if row is not None:
         change_id = row.change_id
@@ -168,10 +193,12 @@ async def evidence_for_revspec(
             consumers=gone,
             decisions=gone,
             provenance=gone,
+            structure=structure,
         )
-        index_commit = None
+        index_commit = digest = None
     else:
         shas = await asyncio.to_thread(_change_commits, root, revspec, row)
+        digest = await asyncio.to_thread(catalog_digest, root)
         inputs = await gather_inputs(
             session,
             repo_id,
@@ -180,10 +207,14 @@ async def evidence_for_revspec(
             shas=shas,
             row=row,
         )
+        inputs = replace(inputs, structure=structure)
         index_commit = getattr(await get_repository(session, repo_id), "head_commit", None)
-    return build_change_evidence(
+    evidence = build_change_evidence(
         bundle, inputs, change_id=change_id, revspec=revspec, index_commit=index_commit
     )
+    if isinstance(inputs.components, Unavailable):
+        digest = None  # not resolved: the next read resolves again
+    return replace(evidence, catalog_digest=digest)
 
 
 # -- stored changes -------------------------------------------------------------
@@ -233,24 +264,30 @@ async def change_evidence(
     risk: Any = None,
     health: Any = None,
     key: OutcomesKey | None = None,
+    catalog: str | None = None,
 ) -> ChangeEvidence:
     """The stored change's checklist: the kept one, or built and kept now.
 
     A kept one whose outcomes were read at another HEAD has that item read
     again and merged into what is stored (:func:`keep_outcomes`). *key* is the
-    HEAD and window to read at, when the caller already has them.
+    HEAD and window to read at, when the caller already has them. A kept one
+    resolved under another component catalog has its components resolved
+    again (:func:`with_current_components`); *catalog* is the catalog's
+    digest now, when the caller already has it.
     """
     from repowise.core.persistence.crud.changes import dump_evidence
 
     if not refresh and (cached := cached_evidence(row)) is not None:
         key = key or await outcomes_key(repo_root)
-        if not await outcomes_stale(repo_root, cached, key):
-            return cached
-        item = await outcomes_item(session, repo_id, repo_root, row, key)
-        await session.flush()
-        merged = await keep_outcomes(session, repo_id, row.change_id, item)
-        session.expire(row, ["evidence_json"])
-        return merged or with_item(cached, item)
+        if await outcomes_stale(repo_root, cached, key):
+            item = await outcomes_item(session, repo_id, repo_root, row, key)
+            await session.flush()
+            merged = await keep_outcomes(session, repo_id, row.change_id, item)
+            session.expire(row, ["evidence_json"])
+            cached = merged or with_item(cached, item)
+        return await with_current_components(
+            session, repo_id, repo_root, row, cached, catalog=catalog
+        )
     evidence = await build_stored_evidence(
         session, repo_id, repo_root, row, risk=risk, health=health
     )
@@ -314,11 +351,14 @@ async def outcomes_item(
     return _outcomes(EvidenceInputs(outcomes=found))
 
 
-def with_item(evidence: ChangeEvidence, item: EvidenceItem) -> ChangeEvidence:
-    """*evidence* with *item* in place of its ``outcomes`` item."""
-    from dataclasses import replace
-
-    return replace(evidence, items=[i for i in evidence.items if i.kind != "outcomes"] + [item])
+def with_item(evidence: ChangeEvidence, *items: EvidenceItem) -> ChangeEvidence:
+    """*evidence* with each of *items* in place of its item of that kind, or added
+    in :data:`~.evidence.KINDS` order."""
+    new = {i.kind: i for i in items}
+    merged = [new.pop(i.kind, i) for i in evidence.items] + list(new.values())
+    rank = {kind: n for n, kind in enumerate(KINDS)}
+    merged.sort(key=lambda i: rank.get(i.kind, len(rank)))
+    return replace(evidence, items=merged)
 
 
 async def with_current_outcomes(
@@ -350,6 +390,21 @@ async def keep_outcomes(
     read at the same HEAD and window is left as it is. ``None`` when no
     checklist is stored.
     """
+    return await _merge_kept(
+        session,
+        repo_id,
+        change_id,
+        lambda stored: (
+            None if _stamp(stored.item("outcomes")) == _stamp(item) else with_item(stored, item)
+        ),
+    )
+
+
+async def _merge_kept(
+    session: Any, repo_id: str, change_id: str, merge: Any
+) -> ChangeEvidence | None:
+    """Read the checklist stored now, keep ``merge(stored)`` unless it is ``None``
+    (nothing to change), and return what is kept. ``None`` when none is stored."""
     from sqlalchemy import select, update
 
     from repowise.core.persistence.crud.changes import dump_evidence
@@ -360,13 +415,159 @@ async def keep_outcomes(
     stored = cached_evidence(SimpleNamespace(evidence_json=raw))
     if stored is None:
         return None
-    if _stamp(stored.item("outcomes")) == _stamp(item):
+    merged = merge(stored)
+    if merged is None:
         return stored
-    merged = with_item(stored, item)
     await session.execute(
         update(Change).where(*where).values(evidence_json=dump_evidence(merged.to_dict()))
     )
     return merged
+
+
+#: Why a kept checklist's components are not read under the catalog now.
+CATALOG_CHANGED = (
+    "not resolved against the current component catalog, and the change's file list "
+    "is not kept in full; --refresh rebuilds it"
+)
+
+
+async def components_stale(
+    repo_root: Path | str, evidence: ChangeEvidence, catalog: str | None = None
+) -> bool:
+    """Whether *evidence* was resolved under another component catalog, or before
+    the catalog was recorded on it."""
+    catalog = catalog or await asyncio.to_thread(catalog_digest, repo_root)
+    return evidence.catalog_digest != catalog
+
+
+def _stored_paths(row: Any) -> list[str] | None:
+    """The change's files as kept on its row; ``None`` when the list was capped."""
+    try:
+        files = json.loads(row.files_json or "[]")
+    except (TypeError, ValueError):
+        return None
+    if len(files) < (row.files_changed or 0):
+        return None
+    return [f["path"] for f in files if isinstance(f, dict) and f.get("path")]
+
+
+async def with_current_components(
+    session: Any,
+    repo_id: str,
+    repo_root: Path | str,
+    row: Any,
+    evidence: ChangeEvidence,
+    *,
+    catalog: str | None = None,
+) -> ChangeEvidence:
+    """*evidence* with its components and owners resolved under the catalog now.
+
+    Path globs are cheap, so a catalog edit is applied on read from the files
+    kept on the change's row, and kept. When that list was capped the catalog
+    is stamped as read: a checklist kept before digests were recorded keeps its
+    components, and one resolved under another catalog has its components item
+    kept as unknown, naming ``--refresh``.
+    """
+    catalog = catalog or await asyncio.to_thread(catalog_digest, repo_root)
+    if evidence.catalog_digest == catalog:
+        return evidence
+    paths = _stored_paths(row)
+    if paths is None:
+        return await _stamp_capped(session, repo_id, row, evidence, catalog)
+    return await _resolve_kept(session, repo_id, repo_root, row, evidence, catalog, paths)
+
+
+async def _stamp_capped(
+    session: Any, repo_id: str, row: Any, evidence: ChangeEvidence, catalog: str
+) -> ChangeEvidence:
+    """A capped checklist under *catalog*: kept, so the next read does no work."""
+    from repowise.core.changes.evidence import _unknown
+
+    item = _unknown("components_touched", "Components touched", CATALOG_CHANGED, "components")
+    # No digest: built before digests were recorded, likely under this catalog.
+    items = () if evidence.catalog_digest is None else (item,)
+    return await _keep_resolved(session, repo_id, row, evidence, catalog, items)
+
+
+async def _keep_resolved(
+    session: Any,
+    repo_id: str,
+    row: Any,
+    evidence: ChangeEvidence,
+    catalog: str,
+    items: Sequence[EvidenceItem],
+) -> ChangeEvidence:
+    """*items* merged into what is stored, stamped with *catalog*, and kept."""
+    current = replace(with_item(evidence, *items), catalog_digest=catalog)
+    await session.flush()
+    kept = await _merge_kept(
+        session,
+        repo_id,
+        row.change_id,
+        lambda stored: (
+            None
+            if stored.catalog_digest == catalog
+            else replace(with_item(stored, *items), catalog_digest=catalog)
+        ),
+    )
+    session.expire(row, ["evidence_json"])
+    return kept or current
+
+
+async def _resolve_kept(
+    session: Any,
+    repo_id: str,
+    repo_root: Path | str,
+    row: Any,
+    evidence: ChangeEvidence,
+    catalog: str,
+    paths: list[str],
+) -> ChangeEvidence:
+    """Components and owners resolved again over *paths*, and kept."""
+    from repowise.core.changes.evidence import _components as components_item
+    from repowise.core.changes.evidence import _owners as owners_item
+
+    root = Path(repo_root)
+    components = await _guard(_components(session, repo_id, root, paths))
+    owners, sources = await _guard_pair(_owners(root, paths, components))
+    code = _code_paths(paths)
+    inputs = EvidenceInputs(
+        code_paths=code, components=components, owners=owners, owner_sources=sources
+    )
+    items = (components_item(inputs), owners_item(inputs, code))
+    if isinstance(components, Unavailable):
+        return with_item(evidence, *items)  # not kept: the next read tries again
+    return await _keep_resolved(session, repo_id, row, evidence, catalog, items)
+
+
+async def forget_kept_outcomes(session: Any, repo_id: str) -> int:
+    """Drop the ``outcomes`` item from every kept checklist; returns how many changed.
+
+    For a change in what counts as a fix with HEAD where it was (a linked bug
+    came or went): the kept item's stamp still matches, so it would never be
+    read again. Without the item a checklist reads its outcomes on next use.
+    """
+    from sqlalchemy import select
+
+    from repowise.core.persistence.crud.changes import dump_evidence
+    from repowise.core.persistence.models import Change
+
+    rows = (
+        await session.execute(
+            select(Change).where(Change.repository_id == repo_id, Change.evidence_json.is_not(None))
+        )
+    ).scalars()
+    dropped = 0
+    for row in rows:
+        kept = cached_evidence(row)
+        if kept is None or kept.item("outcomes") is None:
+            continue
+        kept = replace(kept, items=[i for i in kept.items if i.kind != "outcomes"])
+        row.evidence_json = dump_evidence(kept.to_dict())
+        dropped += 1
+    if dropped:
+        await session.flush()
+    return dropped
 
 
 def cached_evidence(row: Any) -> ChangeEvidence | None:
@@ -410,11 +611,7 @@ async def list_needing_attention(
     """Changes matching *where* whose kept checklist flags attention, newest
     merged first, and their total. Reads kept checklists only, never builds one.
     """
-    from repowise.core.persistence.crud import (
-        ChangeFilter,
-        list_attention_candidates,
-        list_changes,
-    )
+    from repowise.core.persistence.crud import get_changes_by_ids, list_attention_candidates
 
     # Checklists are built on first view, so the prefiltered set stays small;
     # confirm on the parsed evidence, then page here. Ceiling: if checklists
@@ -422,8 +619,7 @@ async def list_needing_attention(
     candidates = await list_attention_candidates(session, repo_id, where)
     ids = [r.change_id for r in candidates if (evidence_summary(r) or {}).get("attention")]
     page = ids[offset:] if limit is None else ids[offset : offset + limit]
-    rows, _ = await list_changes(session, repo_id, ChangeFilter(change_ids=page), limit=None)
-    return rows, len(ids)
+    return await get_changes_by_ids(session, repo_id, page), len(ids)
 
 
 # -- inputs -------------------------------------------------------------------
@@ -522,6 +718,10 @@ async def _components(
                 "bus_factor": int(bus["value"]) if bus.get("basis") == "measured" else None,
             }
         )
+    if mine.unassigned:
+        # Resolution ran and these files belong to no component: a known answer.
+        catalog = "declared" if loaded.catalog.components else "derived"
+        rows.append({"outside": True, "source": catalog, "files": mine.unassigned})
     return rows
 
 
@@ -660,9 +860,7 @@ def _workspace(
             "provider_file": lk.provider_file,
         }
         for lk in store.contract_links
-        if lk.provider_repo == alias
-        and lk.provider_file in touched
-        and lk.consumer_repo != alias
+        if lk.provider_repo == alias and lk.provider_file in touched and lk.consumer_repo != alias
     ]
     return contracts, consumers
 
@@ -775,6 +973,7 @@ async def _change_outcomes(
     )
     from repowise.core.git_refs import is_shallow
     from repowise.core.persistence.crud import get_change
+    from repowise.core.persistence.crud.issue_links import load_tracker_fixes
 
     head, days = key
     stamp = {"as_of": head, "days": days}
@@ -791,8 +990,9 @@ async def _change_outcomes(
     for link in links:
         later = await get_change(session, repo_id, link.sha)
         rows.append({**link.to_dict(), "change_id": later.change_id if later else None})
+    tracker_fixes = await load_tracker_fixes(session, repo_id)
     try:
-        rate = await asyncio.to_thread(file_fix_rate, repo_root, head, target, days)
+        rate = await asyncio.to_thread(file_fix_rate, repo_root, head, target, days, tracker_fixes)
         rate_unknown = None
     except OutcomeUnknownError as exc:
         rate, rate_unknown = None, str(exc)
@@ -820,13 +1020,180 @@ def _change_commits(repo_root: str, revspec: str | None, row: Any) -> list[str]:
     return _read(repo_root, ["rev-list", span]).split()
 
 
+async def file_origins(session: Any | None, repo_id: str, paths: Sequence[str]) -> dict[str, str]:
+    """Each of *paths*' ``code_origin``: stored, else read from the path."""
+    from repowise.core.analysis.test_reach.db import stored_origins
+    from repowise.core.code_origin import origins_of
+
+    stored = await stored_origins(session, repo_id, list(paths)) if session is not None else {}
+    return origins_of(paths, stored)
+
+
+async def _production(session: Any | None, repo_id: str, paths: Sequence[str]) -> list[str]:
+    """*paths* whose ``code_origin`` is production."""
+    origins = await file_origins(session, repo_id, paths)
+    return [p for p in paths if origins[p] == "production"]
+
+
+def _own_paths(pair: Any, row: Any) -> Any:
+    """*pair* narrowed to the paths *row* stores, for an unnamed merge.
+
+    Such a merge may have had changes it carried split out as their own
+    (:mod:`.reconstruct`); it keeps only the files of the commits left to it,
+    while its diff against the first parent still holds theirs. Reading the
+    whole diff would count their structure twice. A capped file list is left
+    whole (a floor, not the change's files). Ceiling: a path both a split-out
+    change and the merge's own commits touched still reads its whole diff;
+    the upgrade is a diff over the merge's own commits only.
+    """
+    from dataclasses import replace
+
+    from repowise.core.changes.reconstruct import KIND_MERGE
+    from repowise.core.changes.store import stored_files
+
+    if getattr(row, "identity_kind", None) != KIND_MERGE:
+        return pair
+    own = {p for p, _, _ in stored_files(row.files_json)}
+    if len(own) < (row.files_changed or 0):
+        return pair
+    kept = [c for c in pair.changes if c.head_path in own or c.base_path in own]
+    return pair if len(kept) == len(pair.changes) else replace(pair, changes=kept)
+
+
+async def change_structure(
+    session: Any, repo_id: str, repo_root: Path | str, row: Any, *, history: bool = False
+) -> Any:
+    """The stored change *row*'s :class:`~.structure.StructureFacts`, without the
+    rest of its checklist: what a summary is told, so it never contradicts them.
+    *history* also reads when the main line gained each measured symbol, which
+    only a window's ranking uses (``api_history``)."""
+    from repowise.core.analysis.change_review import ChangeManifestEntry
+    from repowise.core.changes import structure as st
+    from repowise.core.utc import as_utc
+
+    root = str(repo_root)
+    pair = _own_paths(await asyncio.to_thread(_pair, root, row.head_sha), row)
+    api = await _guard(_api_inputs(session, repo_id, root, pair, _statuses(pair, (), ())))
+    manifest = [ChangeManifestEntry.from_file_change(c) for c in pair.changes]
+    facts = await _structure(session, repo_id, root, pair, manifest, api)
+    landed = getattr(row, "merged_at", None)
+    if not history or not facts.api or landed is None:
+        return facts
+    # When the main line gained each measured symbol, so a window can tell a
+    # symbol its reader never had from a real break (``ranking.mark_born``).
+    try:
+        found = await asyncio.to_thread(
+            st.api_history, root, pair, as_utc(landed).timestamp(), facts.api
+        )
+    except Exception as exc:  # the history is extra: losing it costs no other fact
+        logger.debug("change_history_failed", change=row.change_id, error=str(exc))
+        found = {}
+    return replace(facts, api_history=found)
+
+
+async def _production_links(
+    session: Any, repo_id: str, root: str, added: list[str], manifest: Sequence[Any]
+) -> list[dict[str, Any]]:
+    """New links between components whose two ends are production code: a test
+    importing the code it tests is not a link in the architecture."""
+    from repowise.core.changes.structure import link_rows
+
+    rows = await link_rows(session, repo_id, Path(root), added, [e.path for e in manifest])
+    kept = set(await _production(session, repo_id, sorted({p for r in rows for p in (r["from"], r["to"])})))
+    return [r for r in rows if r["from"] in kept and r["to"] in kept]
+
+
+async def _api_inputs(
+    session: Any, repo_id: str, root: str, pair: Any, statuses: dict[str, str]
+) -> Any:
+    """Both sides of the change's production code, parsed, or why not (``Unavailable``)."""
+    from repowise.core.analysis.change_health.sources import GitRevisionSource
+    from repowise.core.changes.structure import api_inputs
+
+    production = await _production(session, repo_id, sorted(statuses))
+    got = await api_inputs(session, repo_id, GitRevisionSource(root), pair, production)
+    return Unavailable(got) if isinstance(got, str) else got
+
+
+async def _structure(
+    session: Any | None, repo_id: str, root: str, pair: Any, manifest: Sequence[Any], api: Any
+) -> Any:
+    """The change's :class:`~.structure.StructureFacts`; the index facts read
+    unknown without a *session*."""
+    from repowise.core.changes import structure as st
+
+    files = st.file_rows(manifest)
+    # A fixture's or an example's manifest declares nothing the product depends on.
+    kept = set(await _production(session, repo_id, [e.path for e in st.touched_manifests(manifest)]))
+    entries = [e for e in st.touched_manifests(manifest) if e.path in kept]
+    deps, deps_reason = await _dependencies(root, pair, entries)
+    facts = {
+        "files": files,
+        "manifests": [e.path for e in entries],
+        "dependencies": deps,
+        "dependencies_reason": deps_reason,
+    }
+    if session is None:
+        return st.StructureFacts(**facts, links_reason=NO_INDEX, api_reason=NO_INDEX)
+    added = [r["path"] for r in files if r["status"] == "added"]
+    links = await _guard(_production_links(session, repo_id, root, added, manifest))
+    api_rows, api_reason, added_api = _api_facts(api)
+    return st.StructureFacts(
+        **facts,
+        links=None if isinstance(links, Unavailable) else links,
+        links_reason=links.reason if isinstance(links, Unavailable) else None,
+        api=api_rows,
+        api_reason=api_reason,
+        api_added=added_api,
+    )
+
+
+async def _dependencies(root: str, pair: Any, entries: Sequence[Any]) -> tuple[Any, str | None]:
+    """``(rows, None)``, or ``(None, why)`` when the manifests could not be read."""
+    from repowise.core.analysis.change_health.sources import GitRevisionSource
+    from repowise.core.changes.structure import dependency_rows
+
+    head = None if pair.working_tree else pair.head_sha
+    try:
+        rows = await asyncio.to_thread(
+            dependency_rows, GitRevisionSource(root), pair.base_sha or None, head, entries
+        )
+    except ValueError as exc:  # the reader's own why: too many, unread or unparsed manifests
+        return None, str(exc)
+    except Exception as exc:  # a manifest the parsers cannot read costs this fact only
+        return None, f"could not be read: {type(exc).__name__}"
+    return rows, None
+
+
+def _api_facts(api: Any) -> tuple[list[dict[str, Any]] | None, str | None, list[str]]:
+    """The public API rows from the parsed sides, or ``None`` and why they were
+    not compared; then the public symbols the change added."""
+    from repowise.core.changes import structure as st
+
+    if isinstance(api, st.ApiInputs):
+        # A file read on one side only is compared on neither: say so, so no
+        # row there never reads as no break there.
+        missed = (
+            f"{len(api.unparsed)} production file(s) could not be parsed on both sides: "
+            + ", ".join(api.unparsed[:5])
+            if api.unparsed
+            else None
+        )
+        impact = st.api_impact(api)
+        return st.api_rows(impact, api), missed, st.api_added(api)
+    return None, api.reason if isinstance(api, Unavailable) else "not compared", []
+
+
 __all__ = [
     "NO_INDEX",
     "REVIEWER_LIMIT",
     "build_stored_evidence",
     "cached_evidence",
     "change_evidence",
+    "change_structure",
+    "components_stale",
     "evidence_for_revspec",
+    "file_origins",
     "gather_inputs",
     "keep_outcomes",
     "outcomes_item",
@@ -834,6 +1201,7 @@ __all__ = [
     "outcomes_stale",
     "save_evidence",
     "stored_change_at",
+    "with_current_components",
     "with_current_outcomes",
     "with_item",
 ]

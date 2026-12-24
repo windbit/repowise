@@ -128,7 +128,8 @@ def test_persistence_shape_yields_a_staged_plan():
     residual = plan.plan["orchestrator"]
     assert residual["ccn_after"] == residual["ccn_before"] - removed
     # Credited the summed drop, not one span's share.
-    assert plan.impact_delta == pytest.approx(2.0 * removed / residual["ccn_before"], abs=1e-3)
+    assert plan.evidence["recovered_share"] == round(removed / residual["ccn_before"], 3)
+    assert plan.impact_delta > 0
     # Stages carry the raise their sections hold (it propagates unchanged).
     lines = textwrap.dedent(_persist()).splitlines()
     assert any(
@@ -926,12 +927,11 @@ def test_typescript_loop_bodies_are_cut(shape):
         )
     src = f"function run(items, a, b, seen, {opts}) {{\n{loop}  return seen;\n}}\n"
     plan = _plans(src, "typescript", "ts")["run"]
-    if shape == "labelled":
-        # The flow graph keeps a labelled statement whole, so nothing in it
-        # is known to be bound: no stage is cut there.
-        assert "stages" not in plan.plan
-        return
     assert len(plan.plan["stages"]) >= 2
+    if shape == "labelled":
+        # The label is looked through: the loop binds ``item``, which every
+        # stage takes.
+        assert all("item" in s["params"] for s in plan.plan["stages"])
     if shape == "do_while":
         writer = _stage_writing(plan.plan["stages"], src.splitlines(), "if (item.next && item.ok) { item = item.next; } else if (item.done || a) { item = null; }")
         assert writer["returns"] == ["item"]

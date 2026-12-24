@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ from repowise.server.mcp_server import _server
 
 
 @pytest.fixture
-def lifespan_log(monkeypatch):
+def shared():
     log: list[str] = []
 
     @asynccontextmanager
@@ -19,15 +20,16 @@ def lifespan_log(monkeypatch):
         yield
         log.append("down")
 
-    monkeypatch.setattr(_server, "_lifespan", fake_lifespan)
-    monkeypatch.setattr(_server, "_lifespan_users", 0)
-    return log
+    server = SimpleNamespace(lifespan=fake_lifespan)
+    _server._share_lifespan(server)
+    return server, log
 
 
 @pytest.mark.asyncio
-async def test_a_closing_session_keeps_the_state_of_the_sessions_still_open(lifespan_log) -> None:
-    first = _server._shared_lifespan(_server.mcp)
-    second = _server._shared_lifespan(_server.mcp)
+async def test_a_closing_session_keeps_the_state_of_the_sessions_still_open(shared) -> None:
+    server, lifespan_log = shared
+    first = server.lifespan(server)
+    second = server.lifespan(server)
     await first.__aenter__()
     await second.__aenter__()
     await first.__aexit__(None, None, None)
@@ -37,9 +39,10 @@ async def test_a_closing_session_keeps_the_state_of_the_sessions_still_open(life
 
 
 @pytest.mark.asyncio
-async def test_a_session_after_the_last_one_closed_brings_the_state_up_again(lifespan_log) -> None:
-    async with _server._shared_lifespan(_server.mcp):
+async def test_a_session_after_the_last_one_closed_brings_the_state_up_again(shared) -> None:
+    server, lifespan_log = shared
+    async with server.lifespan(server):
         pass
-    async with _server._shared_lifespan(_server.mcp):
+    async with server.lifespan(server):
         pass
     assert lifespan_log == ["up", "down", "up", "down"]

@@ -111,11 +111,12 @@ async def cross_repo_tests_for(
     ``None`` only outside workspace mode or without contract data, so a caller
     can omit its block entirely. Every other empty answer names its reason in
     ``summary``: ``no_matching_links`` when the contract map knows no consumer
-    of those files, ``lookup_failed`` when the join itself broke. Never raises.
+    of those files, ``no_contract_links`` when it links no consumer anywhere (so
+    it cannot tell), ``lookup_failed`` when the join itself broke. Never raises.
     """
     if _state._registry is None:
         return None
-    enricher = _state._cross_repo_enricher
+    enricher = _state.visible_enricher()
     if enricher is None or not getattr(enricher, "has_contract_data", False):
         return None
     try:
@@ -140,7 +141,12 @@ async def cross_repo_tests_for(
             {lk.consumer_repo for lk in links if lk.consumer_repo != lk.provider_repo}
         )
         if not changed or not consumers:
-            return _empty_result("no_matching_links")
+            # Only a map that links something can say these files have no consumer.
+            linked = any(
+                raw.get("consumer_repo") != raw.get("provider_repo")
+                for raw in enricher.contract_links
+            )
+            return _empty_result("no_matching_links" if linked else "no_contract_links")
 
         async with _lock():
             opened = {}
@@ -257,8 +263,9 @@ async def close_test_impact_indexes() -> None:
     """Release every consumer index this process opened. Never raises.
 
     Closing runs under the lock so no join is mid-query on a session being torn
-    down, and the lock is dropped with the indexes it guarded so the next call
-    binds a fresh one to whatever loop is running then.
+    down. The lock stays: a join waiting on it would otherwise run beside one
+    that took a new lock, on the same session. :func:`_lock` rebinds it when the
+    loop changes.
     """
     async with _lock():
         cache = _state._test_impact_indexes
@@ -270,4 +277,3 @@ async def close_test_impact_indexes() -> None:
             except Exception:
                 _log.debug("Error closing the index for '%s'", alias, exc_info=True)
         cache.clear()
-    _state._test_impact_lock = None

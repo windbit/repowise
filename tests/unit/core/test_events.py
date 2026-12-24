@@ -327,15 +327,17 @@ def test_a_config_naming_a_kind_that_no_longer_exists_warns_and_keeps_defaults(t
 
 
 def test_doctor_reports_a_wrong_events_block(tmp_path):
-    from repowise.cli.commands.doctor_cmd.repo_checks import _events_config_check
+    from repowise.cli.commands.doctor_cmd._checks.context import CheckContext
+    from repowise.cli.commands.doctor_cmd._checks.settings import settings_rows
 
-    assert _events_config_check(tmp_path) is None
     (tmp_path / ".repowise").mkdir()
     (tmp_path / ".repowise" / "config.yaml").write_text(
-        "events:\n  kinds: {nope: true}\n", encoding="utf-8"
+        "events:\n  retention_days: 0\n  kinds: {nope: true}\n", encoding="utf-8"
     )
-    check = _events_config_check(tmp_path)
-    assert check is not None and not check.ok and "events.kinds.nope" in check.detail
+    rows = settings_rows(CheckContext(tmp_path, tmp_path / ".repowise"))
+    by_id = {r.id: r for r in rows}
+    assert by_id["setting-events-retention-days"].level == "fail"
+    assert by_id["setting-events-kinds-nope"].level == "warn"
 
 
 def test_owner_key_is_kept_and_digests_are_not_plain_hashes(tmp_path):
@@ -343,9 +345,11 @@ def test_owner_key_is_kept_and_digests_are_not_plain_hashes(tmp_path):
 
     key = snapshot_mod.owner_key(tmp_path)
     assert key is not None and snapshot_mod.owner_key(tmp_path) == key
-    # Some repos commit .repowise/: the key gets its own ignore rule.
-    ignored = (tmp_path / ".gitignore").read_text(encoding="utf-8").splitlines()
-    assert ".repowise/events.key" in ignored
+    # Some repos commit .repowise/: the key gets its own ignore rule, kept
+    # inside .repowise/ so nothing outside it changes.
+    ignored = (tmp_path / ".repowise" / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "/events.key" in ignored
+    assert not (tmp_path / ".gitignore").exists()
     digest = snapshot_mod._keyed(key, "ann@example.com")
     assert digest != hashlib.sha256(b"ann@example.com").hexdigest()[: len(digest)]
 
@@ -357,6 +361,7 @@ def test_owner_key_leaves_a_gitignore_that_already_covers_it(tmp_path):
     (tmp_path / ".gitignore").write_text(".repowise/\n", encoding="utf-8")
     assert snapshot_mod.owner_key(tmp_path) is not None
     assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == ".repowise/\n"
+    assert not (tmp_path / ".repowise" / ".gitignore").exists()
 
 
 def test_owner_key_is_still_gitignored_when_only_info_exclude_covers_it(tmp_path):
@@ -366,8 +371,32 @@ def test_owner_key_is_still_gitignored_when_only_info_exclude_covers_it(tmp_path
     (tmp_path / ".git" / "info").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".git" / "info" / "exclude").write_text(".repowise/\n", encoding="utf-8")
     assert snapshot_mod.owner_key(tmp_path) is not None
-    ignored = (tmp_path / ".gitignore").read_text(encoding="utf-8").splitlines()
-    assert ".repowise/events.key" in ignored
+    ignored = (tmp_path / ".repowise" / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "/events.key" in ignored
+
+
+def test_owner_key_leaves_the_working_tree_clean_outside_repowise(tmp_path):
+    """A committed .repowise/ still keeps the key out, and the root is untouched."""
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (tmp_path / ".repowise").mkdir()
+    (tmp_path / ".repowise" / "config.yaml").write_text("x: 1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "init")
+
+    assert snapshot_mod.owner_key(tmp_path) is not None
+    assert git("status", "--porcelain", "--untracked-files=all") == "?? .repowise/.gitignore\n"
 
 
 def test_main_owners_are_digested_under_the_repo_key(tmp_path):
@@ -439,6 +468,65 @@ async def _run(factory, repo_id, *, head, facts, monkeypatch, stamp="s1", now=No
     async with get_session(factory) as session:
         (await session.get(Repository, repo_id)).head_commit = head
         return await record_snapshot(session, repo_id, now=now)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_hotspots_exclude_a_test_file_git_flags(repo_db):
+    """A test file with is_hotspot=True is left out of snapshot hotspots.
+
+    counts_as_hotspot already holds test (and other non-production) origins
+    out of every hotspot count; the component snapshot used to list the raw
+    flag, so new_hotspot named files the hotspot list does not show.
+    """
+    from repowise.core.events.model import REPO_ROW
+    from repowise.core.persistence.database import get_session
+    from repowise.core.persistence.models import GitMetadata, GraphNode, HealthFileMetric
+
+    factory, repo_id, root = repo_db
+    prod, test_path = "src/app.py", "tests/test_app.py"
+    async with get_session(factory) as session:
+        session.add_all(
+            [
+                GraphNode(repository_id=repo_id, node_id=prod, node_type="file", language="python"),
+                GraphNode(
+                    repository_id=repo_id,
+                    node_id=test_path,
+                    node_type="file",
+                    language="python",
+                    is_test=True,
+                ),
+                GitMetadata(repository_id=repo_id, file_path=prod, is_hotspot=True),
+                GitMetadata(repository_id=repo_id, file_path=test_path, is_hotspot=True),
+                HealthFileMetric(
+                    repository_id=repo_id,
+                    file_path=prod,
+                    code_origin="production",
+                    is_test=False,
+                    nloc=10,
+                ),
+                HealthFileMetric(
+                    repository_id=repo_id,
+                    file_path=test_path,
+                    code_origin="test",
+                    is_test=True,
+                    nloc=10,
+                ),
+            ]
+        )
+        await session.flush()
+        facts = await snapshot_mod.collect_facts(session, repo_id, root, head_commit=None)
+
+    listed = sorted(
+        p for name, row in facts.items() if name != REPO_ROW for p in row.get("hotspots", [])
+    )
+    assert listed == [prod]
+    component = next(name for name in facts if name != REPO_ROW)
+    found = diff_snapshots(
+        {component: {**facts[component], "hotspots": []}},
+        {component: facts[component]},
+    )
+    assert found[0][0] == "new_hotspot"
+    assert found[0][3]["files"] == [prod]
 
 
 @pytest.mark.asyncio

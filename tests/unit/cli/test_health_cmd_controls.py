@@ -44,6 +44,27 @@ def test_an_unknown_value_is_refused_rather_than_silently_defaulted() -> None:
     assert "code-shape" in result.output
 
 
+def test_production_scope_leaves_out_tooling_vendored_and_generated_files() -> None:
+    """``--scope production`` reads the file set ``production_average`` does."""
+
+    def row(path: str, score: float, origin: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            file_path=path, score=score, nloc=100, is_test=False, code_origin=origin
+        )
+
+    rows = [
+        row("src/a.py", 4.0, "production"),
+        row("scripts/release.py", 10.0, "tooling"),
+        row("vendor/lib.js", 10.0, "vendored"),
+        row("src/gen/api_pb2.py", 10.0, "generated"),
+    ]
+    report = SimpleNamespace(metrics=rows, findings=[], kpis={})
+    opts = SimpleNamespace(scope="production", counts=DEFAULT_COUNTS, keeps=lambda _p: True)
+    metrics, _, _ = health_module._scope_report(report, set(), opts)
+    assert [m.file_path for m in metrics] == ["src/a.py"]
+    assert report.kpis["average_health"] == report.kpis["production_average"] == 4.0
+
+
 def test_the_distribution_line_names_every_band() -> None:
     """Three segments on a five-band scale reads as a scale that has three."""
     import re
@@ -77,7 +98,7 @@ def test_the_trend_says_the_controls_do_not_reach_it() -> None:
             resolve.return_value = SimpleNamespace(
                 is_workspace=False,
                 repo_path=Path("."),
-                notice=lambda *a, **k: None,
+                narrow=lambda *a, **k: Path("."),
             )
             result = runner.invoke(cli, ["health", "--trend", "--counts", "code_shape"])
         render.assert_called_once()
@@ -95,7 +116,7 @@ def test_the_trend_stays_quiet_when_no_control_was_passed() -> None:
             resolve.return_value = SimpleNamespace(
                 is_workspace=False,
                 repo_path=Path("."),
-                notice=lambda *a, **k: None,
+                narrow=lambda *a, **k: Path("."),
             )
             result = runner.invoke(cli, ["health", "--trend"])
     assert "do not apply to it" not in result.output
@@ -123,15 +144,71 @@ def test_the_report_leads_with_fix_first() -> None:
     )
     console = Console(file=io.StringIO(), width=400, force_terminal=False)
     with patch("repowise.cli.commands.health_cmd.summary.console", console):
-        _render_fix_first((queue, queue.counts(len(queue.items))))
+        due = queue.part("queue")
+        _render_fix_first((due, queue.counts(len(due.items))))
         _render_fix_first(None)
     out = console.file.getvalue()
-    assert out.startswith("\nFix first (3 of 3 eligible")
+    assert out.startswith("\nFix first (2 of 2 due")
     # The growing, reachable database loop leads; the refactor follows.
     assert " 1. Batch the database calls loops make through load_all " in out
     assert " 2. Start breaking up run (CCN 44, 50 lines): first lift lines 20-35 " in out
+    # The later item is counted as backlog, never listed among the queue's items.
+    assert " 3. " not in out
+    assert "Backlog: 1 lower-priority item, kept apart from the queue" in out
     assert "src/core.py:10" in out
     assert "verify: pytest tests/test_core_0.py" in out
+    # No item here carries a timing, so no measure line is printed.
+    assert "measure before" not in out
+
+
+def test_a_performance_item_says_how_to_re_measure() -> None:
+    """``verify.measure`` reaches the Fix-first lead: the baseline, then the comparison."""
+    from dataclasses import replace
+
+    from repowise.cli.commands.health_cmd.summary import _render_fix_first
+    from repowise.core.analysis.health.fix_first import build_fix_first
+    from repowise.core.perf_measure import verify_measure
+    from tests.unit.health.fix_first_rows import (
+        FINDINGS,
+        METRICS,
+        PERFORMANCE,
+        PLANS,
+        REFACTORING,
+    )
+
+    queue = build_fix_first(
+        metrics=METRICS,
+        findings=FINDINGS,
+        refactoring=REFACTORING,
+        performance=PERFORMANCE,
+        plans=PLANS,
+        limit=1,
+    )
+    target = {
+        "command": "python -m app build",
+        "workload": "app",
+        "class": "entry_point",
+        "cwd": "svc",
+    }
+    item = queue.items[0]
+    timed = replace(item, verify=replace(item.verify, measure=verify_measure(target, "load_all")))
+    console = Console(file=io.StringIO(), width=400, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console):
+        _render_fix_first((replace(queue, items=(timed,)), queue.counts(1)))
+    out = console.file.getvalue()
+    assert (
+        "measure before: repowise perf measure --save before-load_all -- python -m app build "
+        "(from svc)" in out
+    )
+    assert (
+        "measure after: repowise perf measure --against before-load_all -- python -m app build "
+        "(from svc)" in out
+    )
+
+    from repowise.cli.commands.health_cmd.summary import _measure_lines
+
+    at_root = _measure_lines(verify_measure({**target, "cwd": ""}, "load_all"))
+    assert all(line.endswith("[dim](from the repository root)[/dim]") for line in at_root)
 
 
 def _mostly_unanalysed_output(*args: str) -> str:
@@ -168,7 +245,7 @@ def _mostly_unanalysed_output(*args: str) -> str:
             resolve.return_value = SimpleNamespace(
                 is_workspace=False,
                 repo_path=Path("."),
-                notice=lambda *a, **k: None,
+                narrow=lambda *a, **k: Path("."),
             )
             result = runner.invoke(cli, ["health", *args])
     assert result.exit_code == 0, result.output
@@ -179,9 +256,10 @@ def test_a_mostly_unanalysed_repo_gets_no_band_in_any_scope() -> None:
     """A narrowed recompute keeps the unanalysed files in the share."""
     for args in ((), ("--scope", "production")):
         out = _mostly_unanalysed_output(*args)
-        assert "Code health: 10.0/10 ·" in out, args
+        # Never a bare score: coverage sits on the headline itself.
+        assert "Code health: 10.0/10 across 4 of 435 code files ·" in out, args
+        # No band anywhere on the line, the worst file's included.
         assert "Excellent" not in out, args
-        assert "analysed 4 of 435 code files" in out, args
 
 
 def test_the_headline_names_production_code_while_tests_are_in_it() -> None:
@@ -192,7 +270,10 @@ def test_the_headline_names_production_code_while_tests_are_in_it() -> None:
         return console.file.getvalue()
 
     base = {"average_health": 8.0, "production_average": 6.0, "file_count": 2}
-    assert "Production code: 6.0/10 · Worst:" in headline(**base, production_file_count=1)
+    # Every score carries its band: 6.0 is Fair beside a Good headline.
+    assert "[Good] · Production code: 6.0/10 [Fair] · Worst:" in headline(
+        **base, production_file_count=1
+    )
     # Narrowed to production, the two figures are one.
     narrowed = headline(**base, production_file_count=2)
     assert "Production code" not in narrowed and "[Good] · Worst:" in narrowed
@@ -205,7 +286,8 @@ def test_the_headline_names_hotspot_health_only_when_there_is_one() -> None:
             health_module._render_headline(kpis, False, 0)
         return console.file.getvalue()
 
-    assert "Hotspot: 6.5/10 · Worst:" in headline(average_health=8.0, hotspot_health=6.5)
+    out = headline(average_health=8.0, hotspot_health=6.5, worst_performer_score=1.0)
+    assert "Hotspot: 6.5/10 [Fair] · Worst: 1.0/10 [At risk]" in out
     assert "Hotspot" not in headline(average_health=8.0, hotspot_health=None)
 
 
@@ -227,3 +309,134 @@ def test_the_performance_line_leads_with_the_causes_worth_fixing_now() -> None:
         "4 causes worth fixing now · 415 open in production code · 926 overall · "
         "9.03/10K covered LOC · avg score 9.7/10" in out
     )
+    assert "to investigate" not in out
+
+
+def test_the_performance_line_names_the_causes_to_investigate() -> None:
+    """Measured hotspots with no next step are not counted as worth fixing now."""
+    from repowise.cli.commands.health_cmd.summary import _render_performance_section
+    from repowise.core.analysis.health.perf.coverage import PerfCoverage
+    from repowise.core.persistence.crud.analysis.performance import PerformanceHeadline
+
+    coverage = PerfCoverage(analyzed_files=10, covered_files=9, covered_nloc=9000, total_nloc=10000)
+    report = SimpleNamespace(kpis={"performance_average": 10.0})
+    console = Console(file=io.StringIO(), width=400, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console):
+        _render_performance_section(report, coverage, PerformanceHeadline(0, 7, 7, 3.02, 3))
+    assert (
+        "0 causes worth fixing now · 3 to investigate · 7 open in production code · 7 overall"
+        in console.file.getvalue()
+    )
+
+
+def test_the_report_names_the_measured_hotspots_get_health_leaves_out() -> None:
+    """The CLI counts them and get_health does not, so the gap is labelled."""
+    from repowise.cli.commands.health_cmd.summary import _render_agent_hidden_line
+
+    console = Console(file=io.StringIO(), width=400, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console):
+        _render_agent_hidden_line(0)
+        assert console.file.getvalue() == ""
+        _render_agent_hidden_line(2)
+    assert "count 2 measured hotspots with no next step" in console.file.getvalue()
+    assert "get_health leaves those out" in console.file.getvalue()
+
+
+def test_the_headline_floors_every_score_as_status_and_the_web_do() -> None:
+    """8.07 prints 8.0, the figure ``repowise status``, the badge and every page show."""
+    console = Console(file=io.StringIO(), width=400, force_terminal=False)
+    with patch.object(health_module, "console", console):
+        health_module._render_headline(
+            {"average_health": 8.07, "hotspot_health": 6.99, "worst_performer_score": 3.17},
+            False,
+            0,
+        )
+    out = console.file.getvalue()
+    assert "Code health: 8.0/10" in out
+    assert "Hotspot: 6.9/10" in out and "Worst: 3.1/10" in out
+
+
+def test_fix_first_verify_line_discloses_capped_test_count() -> None:
+    """A capped verify command says how many of the reaching tests it runs;
+    an untruncated item stays unchanged (#7322)."""
+    from dataclasses import replace
+
+    from repowise.cli.commands.health_cmd.summary import _render_fix_first
+    from repowise.core.analysis.health.fix_first import build_fix_first
+    from repowise.core.analysis.health.fix_first._parts import _verify
+    from tests.unit.health.fix_first_rows import (
+        FINDINGS,
+        METRICS,
+        PERFORMANCE,
+        PLANS,
+        REFACTORING,
+    )
+
+    queue = build_fix_first(
+        metrics=METRICS,
+        findings=FINDINGS,
+        refactoring=REFACTORING,
+        performance=PERFORMANCE,
+        plans=PLANS,
+        limit=1,
+    )
+    item = queue.items[0]
+
+    capped_tests = [f"tests/test_mod_{i:02d}.py" for i in range(12)]
+    capped_cmd = "pytest " + " ".join(capped_tests)
+    capped_verify = _verify(
+        {"tests": capped_tests, "total": 186, "commands": [capped_cmd], "basis": "inferred"}
+    )
+    assert capped_verify.command_tests == 12
+
+    console = Console(file=io.StringIO(), width=600, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console):
+        _render_fix_first((replace(queue, items=(replace(item, verify=capped_verify),)), queue.counts(1)))
+    out = console.file.getvalue()
+    assert f"verify: {capped_cmd} (runs 12 of 186 tests that reach it)" in out
+
+    # Stored snapshots written before command_tests existed still count the pytest file targets.
+    legacy_verify = replace(capped_verify, command_tests=None)
+    console_legacy = Console(file=io.StringIO(), width=600, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console_legacy):
+        _render_fix_first((replace(queue, items=(replace(item, verify=legacy_verify),)), queue.counts(1)))
+    assert "(runs 12 of 186 tests that reach it)" in console_legacy.file.getvalue()
+
+    # Selector-level tests widened to their containing files disclose the widening instead of
+    # understating the run count (both with command_tests and on pre-field snapshots).
+    selector_tests = [f"tests/test_grp_{i % 3}.py::test_case_{i}" for i in range(12)]
+    widened_cmd = "pytest tests/test_grp_0.py tests/test_grp_1.py tests/test_grp_2.py"
+    widened_verify = _verify(
+        {"tests": selector_tests, "total": 30, "commands": [widened_cmd], "basis": "measured"}
+    )
+    assert widened_verify.command_tests == 12
+    assert widened_verify.command_widened is True
+    console_widened = Console(file=io.StringIO(), width=600, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console_widened):
+        _render_fix_first((replace(queue, items=(replace(item, verify=widened_verify),)), queue.counts(1)))
+    assert "(runs containing files; 12+ of 30 tests that reach it)" in console_widened.file.getvalue()
+
+    legacy_widened = replace(widened_verify, command_tests=None, command_widened=False)
+    console_legacy_widened = Console(file=io.StringIO(), width=600, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console_legacy_widened):
+        _render_fix_first(
+            (replace(queue, items=(replace(item, verify=legacy_widened),)), queue.counts(1))
+        )
+    assert (
+        "(runs containing files; 5+ of 30 tests that reach it)"
+        in console_legacy_widened.file.getvalue()
+    )
+
+    # Untruncated items (even when total exceeds MAX_TESTS=5 but fits in command) show no suffix.
+    full_tests = [f"tests/test_mod_{i:02d}.py" for i in range(8)]
+    full_cmd = "pytest " + " ".join(full_tests)
+    full_verify = _verify(
+        {"tests": full_tests, "total": 8, "commands": [full_cmd], "basis": "inferred"}
+    )
+    assert full_verify.command_tests is None
+    console_full = Console(file=io.StringIO(), width=600, force_terminal=False)
+    with patch("repowise.cli.commands.health_cmd.summary.console", console_full):
+        _render_fix_first((replace(queue, items=(replace(item, verify=full_verify),)), queue.counts(1)))
+    full_out = console_full.file.getvalue()
+    assert f"verify: {full_cmd}" in full_out
+    assert "tests that reach it" not in full_out

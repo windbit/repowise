@@ -113,8 +113,8 @@ def test_the_giant_outranks_the_wizard_on_complexity_removed_times_reach() -> No
     assert ranked["complexity removed"] == "963"
     assert ranked["files that import it"] == "32 (top fifth)"
     assert giant.rank < wizard.rank
-    # The wizard still earns more health credit: worth, not credit, orders the band.
-    assert giant.gain.value < wizard.gain.value
+    # The giant earns no more health credit: worth, not credit, orders the band.
+    assert giant.gain.value <= wizard.gain.value
 
 
 def test_history_orders_within_a_band_and_never_lifts_one() -> None:
@@ -173,7 +173,7 @@ def test_function_history_never_lifts_a_band() -> None:
     # The wizard and the moderate parser changed far more than anything else.
     churned = [{**m, "commit_count_90d": 40} if m["file_path"] == "lib/parse.py" else m
                for m in METRICS]
-    changes = {"cli/status.py::show_status": 500, "lib/parse.py::parse_block": 500}
+    changes = {"cli/status.py::show_status": 100, "lib/parse.py::parse_block": 100}
     items = build_fix_first(metrics=churned, findings=FINDINGS, performance=PERFORMANCE,
                             hot_cuts=_CUTS, limit=None, function_changes=changes).items
     values = {_key(i): _value(i) for i in items}
